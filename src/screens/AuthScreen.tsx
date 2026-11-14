@@ -28,8 +28,17 @@ interface Props {
   navigation: any;
 }
 
-const toVirtualEmail = (name: string) => 
-  `${name.trim().toLowerCase().replace(/[^a-z0-9_]/g, '')}@sukoon.internal`;
+export const toVirtualEmail = (name: string) => {
+  const clean = name.trim().toLowerCase();
+  if (clean.includes('@')) {
+    return clean.replace(/@sukoon\.internal$/i, '@sukoon.app');
+  }
+  return `${clean.replace(/[^a-z0-9_]/g, '')}@sukoon.app`;
+};
+
+export const stripVirtualEmailDomain = (value: string) => {
+  return value.replace(/@sukoon\.(app|internal)$/i, '').split('@')[0];
+};
 
 export function AuthScreen({ navigation }: Props) {
   const [isLoginMode, setIsLoginMode] = useState(true);

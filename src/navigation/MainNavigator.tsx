@@ -96,7 +96,7 @@ export function MainNavigator() {
       try {
         const { data: { session } } = await supabase.auth.getSession();
         if (session?.user) {
-          const rawName = session.user.user_metadata?.username || session.user.email?.split('@')[0] || 'User';
+          const rawName = session.user.user_metadata?.username || session.user.email?.replace(/@sukoon\.(app|internal)$/i, '').split('@')[0] || 'User';
           setActiveSession({ id: session.user.id, username: rawName });
           restorePlaylistsFromCloud(session.user.id).catch(() => {});
         }
