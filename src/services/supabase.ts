@@ -14,8 +14,12 @@ const mmkvAuthStorage = {
   },
 };
 
-const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() || 'https://placeholder.supabase.co';
-const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim() || 'placeholder';
+const supabaseUrl =
+  process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() ||
+  'https://xvglppqxmtrdjyyklmns.supabase.co';
+const supabaseAnonKey =
+  process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh2Z2xwcHF4bXRyZGp5eWtsbW5zIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODcxOTU2NzIsImV4cCI6MjEwMjc3MTY3Mn0.YD0GiOX1Rlk16M6LO4d1KVBBvyCGPsAnJFAyNS83tE4';
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
