@@ -6,10 +6,12 @@ import {
   storage,
 } from '../utils/storage';
 import {
+  findStrictJioSaavnMatch,
   getResolvedStreamInfo,
   invalidateStreamCache,
   resolveTrackForPlayback,
   registerTrackMetadata,
+  ResolvedAudioStream,
 } from './musicApi';
 
 const MIN_VALID_CACHE_BYTES = 50 * 1024; // > 50 KB integrity threshold
@@ -19,6 +21,8 @@ const PREFETCH_DELAY_MS = 1500; // Wait ~1.5s after song starts so current song 
 const MAX_NEXT_PREFETCH_COUNT = 2;
 const DOWNLOAD_TIMEOUT_MS = 35000;
 const LRU_INDEX_STORAGE_KEY = '@sukoon_audio_cache_lru_v1';
+const CACHE_VERSION = 2;
+const CACHE_VERSION_STORAGE_KEY = '@sukoon_audio_cache_version';
 
 const CACHE_DIR = FileSystem.cacheDirectory
   ? `${FileSystem.cacheDirectory.replace(/\/+$/, '')}/sukoon_audio_cache/`
@@ -45,6 +49,8 @@ export type OnPrefetchTrackReadyCallback = (
 
 let lruMapCache: Record<string, CacheLruRecord> | null = null;
 let dirInitialized = false;
+let cacheVersionVerified = false;
+let cacheVersionPromise: Promise<void> | null = null;
 let prefetchDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let activeDownload: ActiveDownloadState | null = null;
 let activeAbortController: AbortController | null = null;
@@ -119,8 +125,38 @@ function removeLruRecord(key: string): void {
   } catch {}
 }
 
+async function ensureCacheVersion(): Promise<void> {
+  if (cacheVersionVerified) return;
+  if (cacheVersionPromise) return cacheVersionPromise;
+
+  cacheVersionPromise = (async () => {
+    try {
+      const storedVersion = storage.getNumber(CACHE_VERSION_STORAGE_KEY);
+      if (storedVersion !== CACHE_VERSION) {
+        if (CACHE_DIR) {
+          const info = await FileSystem.getInfoAsync(CACHE_DIR).catch(() => ({ exists: false }));
+          if (info.exists) {
+            await FileSystem.deleteAsync(CACHE_DIR, { idempotent: true }).catch(() => {});
+          }
+        }
+        dirInitialized = false;
+        saveLruMap({});
+        storage.set(CACHE_VERSION_STORAGE_KEY, CACHE_VERSION);
+      }
+      cacheVersionVerified = true;
+    } catch (err) {
+      console.warn('[AudioCacheService] Cache version migration warning:', err);
+    } finally {
+      cacheVersionPromise = null;
+    }
+  })();
+
+  return cacheVersionPromise;
+}
+
 async function ensureCacheDir(): Promise<boolean> {
   if (!CACHE_DIR) return false;
+  await ensureCacheVersion();
   if (dirInitialized) {
     try {
       const info = await FileSystem.getInfoAsync(CACHE_DIR);
@@ -169,6 +205,7 @@ function isTrackPermanentlyDownloaded(trackId?: string | null): boolean {
 export async function getCachedUri(trackId?: string | null): Promise<string | null> {
   try {
     if (!trackId || !CACHE_DIR) return null;
+    await ensureCacheVersion();
     const key = normalizeAudioCacheKey(trackId);
     if (!key) return null;
     const finalPath = getFinalFilePath(key);
@@ -333,6 +370,8 @@ async function downloadTrackAtomically(
   signal: AbortSignal,
   bypassStreamCache = false
 ): Promise<string | null> {
+  let dlTimedOut = false;
+  const dlStateRef: { current: ActiveDownloadState | null } = { current: null };
   try {
     if (!track?.id || signal.aborted || generation !== prefetchGeneration) {
       return null;
@@ -361,11 +400,12 @@ async function downloadTrackAtomically(
 
     // 3. Resolve audio-only URL
     registerTrackMetadata(track);
-    const streamInfo = await getResolvedStreamInfo(track.id, {
+    let streamInfo: ResolvedAudioStream | null = await getResolvedStreamInfo(track.id, {
       title: track.title,
       artist: track.artist,
       duration: track.duration,
       bypassCache: bypassStreamCache,
+      forceFallback: bypassStreamCache,
       signal,
     });
 
@@ -373,42 +413,79 @@ async function downloadTrackAtomically(
       return null;
     }
 
-    // 4. Clean up any stale tmp before downloading
-    await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+    const attemptSingleShotDownload = async (info: ResolvedAudioStream) => {
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
 
-    const resumable = FileSystem.createDownloadResumable(
-      streamInfo.url,
-      tmpPath,
-      streamInfo.headers ? { headers: streamInfo.headers } : {}
-    );
+      const resumable = FileSystem.createDownloadResumable(
+        info.url,
+        tmpPath,
+        info.headers ? { headers: info.headers } : {}
+      );
 
-    const dlState: ActiveDownloadState = {
-      key,
-      tmpPath,
-      resumable,
-      cancelled: false,
+      const nextState: ActiveDownloadState = {
+        key,
+        tmpPath,
+        resumable,
+        cancelled: false,
+      };
+      dlStateRef.current = nextState;
+      activeDownload = nextState;
+
+      dlTimedOut = false;
+      const dlTimeoutId = setTimeout(() => {
+        dlTimedOut = true;
+        nextState.cancelled = true;
+        resumable.cancelAsync().catch(() => {});
+      }, DOWNLOAD_TIMEOUT_MS);
+
+      try {
+        return await resumable.downloadAsync();
+      } finally {
+        clearTimeout(dlTimeoutId);
+        if (activeDownload === nextState) {
+          activeDownload = null;
+        }
+      }
     };
-    activeDownload = dlState;
 
-    let dlTimedOut = false;
-    const dlTimeoutId = setTimeout(() => {
-      dlTimedOut = true;
-      dlState.cancelled = true;
-      resumable.cancelAsync().catch(() => {});
-    }, DOWNLOAD_TIMEOUT_MS);
+    // 4. Clean up any stale tmp and download
+    let result: FileSystem.FileSystemDownloadResult | undefined =
+      await attemptSingleShotDownload(streamInfo).catch((err) => {
+        if (streamInfo?.source === 'youtube_direct') {
+          return undefined;
+        }
+        throw err;
+      });
 
-    let result: FileSystem.FileSystemDownloadResult | undefined;
-    try {
-      result = await resumable.downloadAsync();
-    } finally {
-      clearTimeout(dlTimeoutId);
-      if (activeDownload === dlState) {
-        activeDownload = null;
+    // If YouTube CDN rejects single-shot cache download with 403, try strictly verified studio audio (NO covers)
+    const firstStatus = result?.status ?? 0;
+    if (
+      (!result || firstStatus === 401 || firstStatus === 403 || firstStatus === 410) &&
+      !dlTimedOut &&
+      !dlStateRef.current?.cancelled &&
+      !signal.aborted &&
+      generation === prefetchGeneration &&
+      streamInfo.source === 'youtube_direct' &&
+      track.title
+    ) {
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+      const strictSaavn = await findStrictJioSaavnMatch(
+        track.title,
+        track.artist,
+        track.duration,
+        false,
+        signal,
+        false,
+        track.id
+      );
+      if (strictSaavn?.url && !signal.aborted && generation === prefetchGeneration) {
+        streamInfo = strictSaavn;
+        result = await attemptSingleShotDownload(strictSaavn);
       }
     }
 
     if (
-      dlState.cancelled ||
+      dlStateRef.current?.cancelled ||
       dlTimedOut ||
       signal.aborted ||
       generation !== prefetchGeneration
@@ -460,6 +537,16 @@ async function downloadTrackAtomically(
       const tmp = getTempFilePath(key);
       if (tmp) await FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => {});
     } catch {}
+    if (
+      !dlTimedOut &&
+      !dlStateRef.current?.cancelled &&
+      !bypassStreamCache &&
+      !signal.aborted &&
+      generation === prefetchGeneration
+    ) {
+      invalidateStreamCache(track?.id);
+      return downloadTrackAtomically(track, generation, signal, true);
+    }
     console.warn(`[AudioCacheService] Background cache skipped for ${track?.id}:`, err);
     return null;
   }
@@ -621,8 +708,30 @@ export function scheduleQueuePrefetch(
   }
 }
 
+export async function deleteCachedTrack(trackId?: string | null): Promise<void> {
+  try {
+    const key = normalizeAudioCacheKey(trackId);
+    if (!key) return;
+    if (activeDownload && activeDownload.key === key) {
+      await cancelActiveDownloadInternal();
+    }
+    const finalPath = getFinalFilePath(key);
+    const tmpPath = getTempFilePath(key);
+    if (finalPath) {
+      await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
+    }
+    if (tmpPath) {
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+    }
+    removeLruRecord(key);
+  } catch (err) {
+    console.warn('[AudioCacheService] deleteCachedTrack warning:', err);
+  }
+}
+
 export async function initAudioCache(): Promise<void> {
   try {
+    await ensureCacheVersion();
     await ensureCacheDir();
     await enforceCacheLimits();
   } catch {}
@@ -638,6 +747,8 @@ export async function clearAudioCache(): Promise<void> {
     }
     dirInitialized = false;
     saveLruMap({});
+    storage.set(CACHE_VERSION_STORAGE_KEY, CACHE_VERSION);
+    cacheVersionVerified = true;
     await ensureCacheDir();
   } catch (err) {
     console.warn('[AudioCacheService] clearAudioCache warning:', err);

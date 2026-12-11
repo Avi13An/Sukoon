@@ -26,6 +26,7 @@ export interface StreamResolutionOptions {
   artist?: string;
   duration?: number;
   preferLowBitrate?: boolean;
+  forceFallback?: boolean;
   bypassCache?: boolean;
   signal?: AbortSignal;
 }
@@ -38,6 +39,7 @@ interface StreamCacheEntry {
 const streamUrlCache = new Map<string, StreamCacheEntry>();
 const inFlightStreamRequests = new Map<string, Promise<ResolvedAudioStream | null>>();
 const trackMetadataCache = new Map<string, TrackMetadata>();
+const knownVideoDurationCache = new Map<string, number>();
 const resolvedVirtualTrackCache = new Map<string, { track: TrackMetadata; expiresAt: number }>();
 
 function normalizeCleanId(id?: string | null): string {
@@ -220,8 +222,10 @@ export const getArtistTopTracks = async (artistName: string): Promise<TrackMetad
 
 interface StreamFormatCandidate {
   url: string;
+  itag?: number;
   bitrateKbps?: number;
   mimeType?: string;
+  isMuxed?: boolean;
 }
 
 function isUrlNotExpired(url: string): boolean {
@@ -237,11 +241,13 @@ function isUrlNotExpired(url: string): boolean {
   return true;
 }
 
-function pickAudioOnlyFormat(
+function pickOrderedAudioCandidates(
   adaptiveFormats: any[],
   formats: any[],
-  preferLowBitrate: boolean
-): StreamFormatCandidate | null {
+  preferLowBitrate: boolean,
+  hlsManifestUrl?: string,
+  preferContainerCompat: boolean = false
+): { audioCandidates: StreamFormatCandidate[]; muxedCandidates: StreamFormatCandidate[] } {
   const isAndroid = Platform.OS === 'android';
 
   const validAdaptive = (Array.isArray(adaptiveFormats) ? adaptiveFormats : []).filter(
@@ -251,57 +257,88 @@ function pickAudioOnlyFormat(
       f.url.startsWith('http') &&
       typeof f.mimeType === 'string' &&
       f.mimeType.startsWith('audio/') &&
-      (isAndroid || !f.mimeType.includes('webm'))
+      (isAndroid || !f.mimeType.includes('webm')) &&
+      (!preferContainerCompat || !f.mimeType.includes('webm'))
   );
 
-  // Target efficient audio-only formats (~128-160kbps standard, ~48-80kbps low-bandwidth fallback)
+  // Target efficient audio-only formats (~128-160kbps standard, ~48-80kbps low-bandwidth)
   const preferredItags = preferLowBitrate
-    ? (isAndroid ? [139, 249, 250, 140, 251] : [139, 140])
-    : (isAndroid ? [140, 250, 251, 249, 139] : [140, 139]);
+    ? (isAndroid && !preferContainerCompat ? [139, 249, 250, 140, 251] : [139, 140])
+    : (isAndroid && !preferContainerCompat ? [140, 251, 250, 249, 139] : [140, 139]);
+
+  const seenUrls = new Set<string>();
+  const audioCandidates: StreamFormatCandidate[] = [];
 
   for (const itag of preferredItags) {
-    const match = validAdaptive.find((f: any) => f.itag === itag);
-    if (match?.url) {
-      return {
-        url: match.url,
-        bitrateKbps: match.bitrate ? Math.round(Number(match.bitrate) / 1000) : undefined,
-        mimeType: match.mimeType?.split(';')[0],
-      };
+    const matches = validAdaptive.filter((f: any) => f.itag === itag);
+    for (const match of matches) {
+      if (match?.url && !seenUrls.has(match.url)) {
+        seenUrls.add(match.url);
+        audioCandidates.push({
+          url: match.url,
+          itag: match.itag,
+          bitrateKbps: match.bitrate ? Math.round(Number(match.bitrate) / 1000) : undefined,
+          mimeType: match.mimeType?.split(';')[0],
+        });
+      }
     }
   }
 
-  // Fallback to closest audio-only adaptive bitrate (~128kbps target or ~64kbps low-bandwidth)
-  if (validAdaptive.length > 0) {
-    const targetBps = preferLowBitrate ? 64_000 : 128_000;
-    const sorted = [...validAdaptive].sort((a: any, b: any) => {
+  // Add remaining valid adaptive audio-only formats ordered closest to target bitrate
+  const targetBps = preferLowBitrate ? 64_000 : 128_000;
+  const remaining = [...validAdaptive]
+    .filter((f: any) => !seenUrls.has(f.url))
+    .sort((a: any, b: any) => {
       const ba = Number(a.bitrate) || 128_000;
       const bb = Number(b.bitrate) || 128_000;
       return Math.abs(ba - targetBps) - Math.abs(bb - targetBps);
     });
-    const best = sorted[0];
-    if (best?.url) {
-      return {
-        url: best.url,
-        bitrateKbps: best.bitrate ? Math.round(Number(best.bitrate) / 1000) : undefined,
-        mimeType: best.mimeType?.split(';')[0],
-      };
+
+  for (const f of remaining) {
+    if (f?.url && !seenUrls.has(f.url)) {
+      seenUrls.add(f.url);
+      audioCandidates.push({
+        url: f.url,
+        itag: f.itag,
+        bitrateKbps: f.bitrate ? Math.round(Number(f.bitrate) / 1000) : undefined,
+        mimeType: f.mimeType?.split(';')[0],
+      });
     }
   }
 
-  // Absolute last resort: progressive muxed format ONLY when zero audio-only formats exist
+  // Fallback within audio stage: HLS manifest (when provided, e.g. iOS client)
+  if (typeof hlsManifestUrl === 'string' && hlsManifestUrl.startsWith('http') && !seenUrls.has(hlsManifestUrl)) {
+    seenUrls.add(hlsManifestUrl);
+    audioCandidates.push({
+      url: hlsManifestUrl,
+      mimeType: 'application/x-mpegURL',
+    });
+  }
+
+  // Explicit progressive MP4 fallback pool (itag 18 first) in case all audio-only adaptive streams return 403/fail
   const validMuxed = (Array.isArray(formats) ? formats : []).filter(
     (f: any) => f && typeof f.url === 'string' && f.url.startsWith('http')
   );
-  const f18 = validMuxed.find((f: any) => f.itag === 18) || validMuxed[0];
-  if (f18?.url) {
-    return {
-      url: f18.url,
-      bitrateKbps: f18.bitrate ? Math.round(Number(f18.bitrate) / 1000) : undefined,
-      mimeType: f18.mimeType?.split(';')[0],
-    };
+  const muxedCandidates: StreamFormatCandidate[] = [];
+  const sortedMuxed = [...validMuxed].sort((a: any, b: any) => {
+    if (a.itag === 18 && b.itag !== 18) return -1;
+    if (b.itag === 18 && a.itag !== 18) return 1;
+    return (Number(a.bitrate) || 999_999) - (Number(b.bitrate) || 999_999);
+  });
+  for (const mf of sortedMuxed) {
+    if (mf?.url && !seenUrls.has(mf.url)) {
+      seenUrls.add(mf.url);
+      muxedCandidates.push({
+        url: mf.url,
+        itag: mf.itag,
+        bitrateKbps: mf.bitrate ? Math.round(Number(mf.bitrate) / 1000) : undefined,
+        mimeType: mf.mimeType?.split(';')[0] || 'video/mp4',
+        isMuxed: true,
+      });
+    }
   }
 
-  return null;
+  return { audioCandidates, muxedCandidates };
 }
 
 // Pure-JS Base64 + DES-ECB decoder for JioSaavn encrypted media URLs (zero native dependencies)
@@ -408,66 +445,267 @@ function decryptSaavnMediaUrl(encryptedBase64: string): string {
   }
 }
 
-const SAAVN_SKIP_VARIANT_KEYWORDS = [
-  'lofi', 'lo-fi', 'slowed', 'reverb', 'remix', 'unplugged', 'cover',
-  'mashup', 'karaoke', 'instrumental', '8d', 'nightcore', 'live',
-  'concert', 'coke studio', 'acoustic', 'sped up', 'parody', 'tribute',
+const SAAVN_VARIANT_KEYWORDS = [
+  'cover',
+  'female',
+  'male',
+  'version',
+  'unplugged',
+  'reprise',
+  'acoustic',
+  'karaoke',
+  'instrumental',
+  'lofi',
+  'lo-fi',
+  'slowed',
+  'reverb',
+  'remix',
+  'tribute',
+  'mashup',
+  'piano',
+  'guitar',
+  'violin',
+  'ringtone',
+  'bgm',
+  'nightcore',
+  '8d',
+  'sped up',
+  'parody',
+  'live',
+  'concert',
+  'coke studio',
 ];
 
 const MUSIC_LABEL_NAMES = [
-  't-series', 't series', 'zee music', 'sony music', 'yrf', 'tips',
-  'saregama', 'speed records', 'desi music factory', 'vevo', 'topic',
-  'various artists', 'eros now', 'shemaroo',
+  't-series', 't series', 'zee music', 'zee music company', 'sony music', 'sony music india',
+  'yrf', 'tips', 'tips official', 'saregama', 'speed records', 'desi music factory',
+  'vevo', 'topic', 'various artists', 'eros now', 'shemaroo',
 ];
 
-function normalizeMatchText(text: string): string {
+function decodeHtmlEntities(text: string): string {
   return (text || '')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;/gi, "'")
+    .replace(/&amp;/gi, '&');
+}
+
+function normalizeMatchText(text: string, stripTrailingPipe = true): string {
+  let cleaned = decodeHtmlEntities(text || '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
-    .replace(/&quot;|&#039;|&amp;/g, ' ')
-    .replace(/[\(\[\{].*?[\)\]\}]/g, ' ')
-    .replace(/[\|\-–—].*$/g, ' ')
+    .replace(/[\(\[\{].*?[\)\]\}]/g, ' ');
+  if (stripTrailingPipe) {
+    cleaned = cleaned.replace(/\|.*$/g, ' ');
+  }
+  return cleaned
+    .replace(/(?:\s*[-–—]\s*(?:official(?:\s+music)?\s*(?:video|audio)?|full\s*(?:song|video|audio)|lyrical?(?:\s+video)?|lyrics|hd|4k|from\s+["']?.*)).*$/i, ' ')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-async function resolveSaavnStrictStream(
+function extractVariantKeywordsPresent(rawText: string): Set<string> {
+  const normalized = decodeHtmlEntities(rawText || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const found = new Set<string>();
+  for (const kw of SAAVN_VARIANT_KEYWORDS) {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = kw === 'lo-fi'
+      ? '\\blo[\\s-]?fi\\b'
+      : `\\b${escaped.replace(/\\s+/g, '\\s+')}\\b`;
+    if (new RegExp(pattern, 'i').test(normalized)) {
+      found.add(kw === 'lo-fi' ? 'lofi' : kw);
+    }
+  }
+  return found;
+}
+
+function parsePrimaryArtistUnits(artistStr?: string): string[][] {
+  if (!artistStr) return [];
+  const cleanedRaw = decodeHtmlEntities(artistStr)
+    .replace(/\s*[-–—]\s*topic\b/gi, '')
+    .replace(/\b(?:official|vevo)\b/gi, '')
+    .trim();
+
+  const segments = cleanedRaw
+    .split(/[,&/;•+]|\b(?:feat\.?|ft\.?|featuring|with)\b/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const units: string[][] = [];
+  for (const seg of segments) {
+    const norm = normalizeMatchText(seg, false);
+    if (!norm || norm === 'unknown artist' || norm === 'unknown' || norm === 'artist') continue;
+    if (MUSIC_LABEL_NAMES.some((lbl) => norm === lbl || norm.startsWith(`${lbl} `))) continue;
+    const tokens = norm.split(' ').filter((t) => t.length >= 2);
+    if (tokens.length > 0) {
+      units.push(tokens);
+    }
+  }
+  return units;
+}
+
+function extractSaavnCandidateArtists(item: any): string {
+  const parts: string[] = [];
+  if (Array.isArray(item?.more_info?.artistMap?.primary_artists)) {
+    parts.push(...item.more_info.artistMap.primary_artists.map((a: any) => a?.name || ''));
+  }
+  if (Array.isArray(item?.more_info?.artistMap?.featured_artists)) {
+    parts.push(...item.more_info.artistMap.featured_artists.map((a: any) => a?.name || ''));
+  }
+  if (Array.isArray(item?.artists?.primary)) {
+    parts.push(...item.artists.primary.map((a: any) => a?.name || ''));
+  } else if (Array.isArray(item?.artists)) {
+    parts.push(...item.artists.map((a: any) => (typeof a === 'string' ? a : a?.name || '')));
+  } else if (typeof item?.artists === 'string') {
+    parts.push(item.artists);
+  }
+  parts.push(
+    String(item?.more_info?.singers || ''),
+    String(item?.more_info?.music || ''),
+    String(item?.more_info?.primary_artists || ''),
+    String(item?.primaryArtists || ''),
+    String(item?.featuredArtists || ''),
+    String(item?.singers || '')
+  );
+  return normalizeMatchText(parts.filter(Boolean).join(' '), false);
+}
+
+export function verifyStrictJioSaavnCandidate(
+  item: any,
+  reqTitle: string,
+  reqArtist?: string,
+  expectedDurationSec?: number,
+  isVirtualChartId: boolean = false
+): boolean {
+  if (!item) return false;
+
+  const cTitleRaw = decodeHtmlEntities(String(item?.title || item?.song || item?.name || ''));
+  const cAlbumRaw = decodeHtmlEntities(
+    typeof item?.album === 'string'
+      ? item.album
+      : String(item?.album?.name || item?.more_info?.album || '')
+  );
+  const cSubtitleRaw = decodeHtmlEntities(String(item?.subtitle || item?.more_info?.subtitle || ''));
+  if (!cTitleRaw) return false;
+
+  // Gate 1: Strict Cover / Variant Rejection across candidate title, album, and subtitle
+  const reqVariants = extractVariantKeywordsPresent(reqTitle);
+  const candVariants = extractVariantKeywordsPresent(`${cTitleRaw} ${cAlbumRaw} ${cSubtitleRaw}`);
+  for (const v of candVariants) {
+    if (!reqVariants.has(v)) return false;
+  }
+  for (const v of reqVariants) {
+    if (!candVariants.has(v)) return false;
+  }
+
+  // Gate 2: Clean Core Title Verification
+  let adjustedReqTitle = decodeHtmlEntities(reqTitle);
+  const artistUnits = parsePrimaryArtistUnits(reqArtist);
+  if (artistUnits.length > 0) {
+    const firstArtistJoined = artistUnits[0].join(' ');
+    const dashParts = adjustedReqTitle.split(/\s*[-–—]\s*/);
+    if (dashParts.length >= 2) {
+      const leftNorm = normalizeMatchText(dashParts[0], false);
+      if (leftNorm === firstArtistJoined) {
+        adjustedReqTitle = dashParts.slice(1).join(' - ');
+      }
+    }
+  }
+
+  const reqCoreTitle = normalizeMatchText(adjustedReqTitle);
+  const candCoreTitle = normalizeMatchText(cTitleRaw);
+  if (!reqCoreTitle || reqCoreTitle.length < 2 || !candCoreTitle) return false;
+
+  // Reject mashups ("x" / "vs") when not requested
+  const reqHasMashupConnector = /\b(?:x|vs)\b/i.test(reqCoreTitle);
+  const candHasMashupConnector = /\b(?:x|vs)\b/i.test(candCoreTitle);
+  if (candHasMashupConnector && !reqHasMashupConnector) return false;
+
+  if (candCoreTitle !== reqCoreTitle) {
+    const reqTokens = reqCoreTitle.split(' ').filter((t) => t.length >= 2);
+    const candTokens = candCoreTitle.split(' ').filter((t) => t.length >= 2);
+    if (reqTokens.length === 0 || candTokens.length === 0) return false;
+
+    const matchedReq = reqTokens.filter((t) => candTokens.includes(t)).length;
+    const matchedCand = candTokens.filter((t) => reqTokens.includes(t)).length;
+    const fwdCoverage = matchedReq / reqTokens.length;
+    const revCoverage = matchedCand / candTokens.length;
+
+    // Also allow stripping movie tag suffix after '-' on YT title (e.g., "Kesariya - Brahmastra")
+    const beforeDash = normalizeMatchText(adjustedReqTitle.replace(/\s*[-–—].*$/, ''));
+    const exactBeforeDash = beforeDash.length >= 3 && candCoreTitle === beforeDash;
+
+    if (!exactBeforeDash && (fwdCoverage < 0.8 || revCoverage < 0.75)) {
+      return false;
+    }
+  }
+
+  // Gate 3: Mandatory Strict Artist Credit Verification (NEVER allow title-only bypass)
+  if (artistUnits.length === 0) {
+    return false;
+  }
+  const candArtistsStr = extractSaavnCandidateArtists(item);
+  if (!candArtistsStr) return false;
+  const candArtistTokens = new Set(candArtistsStr.split(' ').filter(Boolean));
+
+  const artistVerified = artistUnits.some((unitTokens) => {
+    if (unitTokens.length === 0) return false;
+    const phrase = unitTokens.join(' ');
+    if (` ${candArtistsStr} `.includes(` ${phrase} `)) return true;
+    return unitTokens.every((tok) => candArtistTokens.has(tok));
+  });
+  if (!artistVerified) {
+    return false;
+  }
+
+  // Gate 4: Strict Duration Match Gate (+-10s or +-8% tolerance)
+  const cDur = Number(item?.more_info?.duration || item?.duration || 0);
+  const isSyntheticChartPlaceholder = isVirtualChartId && expectedDurationSec === 210;
+  if (expectedDurationSec && expectedDurationSec > 30 && !isSyntheticChartPlaceholder) {
+    if (cDur <= 0) return false;
+    const maxAllowedDiff = Math.max(10, Math.round(expectedDurationSec * 0.08));
+    if (cDur < 45 || Math.abs(cDur - expectedDurationSec) > maxAllowedDiff) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export async function findStrictJioSaavnMatch(
   title: string,
   artist?: string,
   expectedDurationSec?: number,
   preferLowBitrate: boolean = false,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isVirtualChartId: boolean = false,
+  trackIdHint?: string
 ): Promise<ResolvedAudioStream | null> {
   try {
-    const rawCombined = `${title || ''} ${artist || ''}`.toLowerCase();
-    if (SAAVN_SKIP_VARIANT_KEYWORDS.some((kw) => rawCombined.includes(kw))) {
-      return null;
-    }
+    const cleanHint = normalizeCleanId(trackIdHint);
+    const metaDur = cleanHint ? (knownVideoDurationCache.get(cleanHint) || trackMetadataCache.get(cleanHint)?.duration) : undefined;
+    const effectiveDuration = expectedDurationSec && expectedDurationSec > 0 ? expectedDurationSec : metaDur;
+    const artistUnits = parsePrimaryArtistUnits(artist);
+    if (artistUnits.length === 0) return null;
 
     const cleanTitle = normalizeMatchText(title);
     if (!cleanTitle || cleanTitle.length < 2) return null;
 
-    const cleanArtist = normalizeMatchText(artist || '');
-    const artistIsLabelOrGeneric =
-      !cleanArtist ||
-      cleanArtist === 'unknown artist' ||
-      cleanArtist === 'artist' ||
-      MUSIC_LABEL_NAMES.some((l) => cleanArtist.includes(l));
-
-    const query = artistIsLabelOrGeneric
-      ? cleanTitle
-      : `${cleanTitle} ${cleanArtist.split(/\s+/).slice(0, 3).join(' ')}`;
+    const primaryArtistQuery = artistUnits[0].slice(0, 3).join(' ');
+    const query = `${cleanTitle} ${primaryArtistQuery}`.trim();
 
     let results: any[] = [];
     let isMirrorPayload = false;
 
     const officialPromise = (async () => {
       const sr = await fetchWithTimeout(
-        `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=5&p=1&q=${encodeURIComponent(query)}`,
+        `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=6&p=1&q=${encodeURIComponent(query)}`,
         { headers: { 'User-Agent': BROWSER_UA } },
-        2800,
+        2600,
         signal
       );
       if (!sr.ok) throw new Error('Saavn official non-ok');
@@ -479,9 +717,9 @@ async function resolveSaavnStrictStream(
 
     const mirrorPromise = (async () => {
       const mr = await fetchWithTimeout(
-        `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=5`,
+        `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=6`,
         {},
-        3200,
+        2800,
         signal
       );
       if (!mr.ok) throw new Error('Saavn mirror non-ok');
@@ -501,50 +739,8 @@ async function resolveSaavnStrictStream(
 
     if (results.length === 0) return null;
 
-    const titleTokens = cleanTitle.split(' ').filter((t) => t.length >= 2);
-    const artistTokens = artistIsLabelOrGeneric
-      ? []
-      : cleanArtist.split(' ').filter((t) => t.length >= 3);
-
     for (const item of results) {
-      const cTitleRaw = String(item?.title || item?.song || item?.name || '');
-      const cTitle = normalizeMatchText(cTitleRaw);
-      if (!cTitle) continue;
-      if (SAAVN_SKIP_VARIANT_KEYWORDS.some((kw) => cTitleRaw.toLowerCase().includes(kw))) {
-        continue;
-      }
-
-      const cTokens = cTitle.split(' ');
-      const matchedCount = titleTokens.filter(
-        (t) => cTokens.includes(t) || cTitle.includes(t)
-      ).length;
-      const tokenRatio = titleTokens.length > 0 ? matchedCount / titleTokens.length : 0;
-      const isExactOrSub =
-        cTitle === cleanTitle ||
-        (cleanTitle.length >= 5 && (cTitle.includes(cleanTitle) || cleanTitle.includes(cTitle)));
-
-      if (!isExactOrSub && tokenRatio < 0.75) continue;
-
-      const primaryList = Array.isArray(item?.more_info?.artistMap?.primary_artists)
-        ? item.more_info.artistMap.primary_artists.map((a: any) => a?.name || '').join(' ')
-        : '';
-      const cArtists = normalizeMatchText(
-        `${item?.more_info?.singers || ''} ${item?.more_info?.music || ''} ${primaryList} ${item?.primaryArtists || ''} ${item?.featuredArtists || ''} ${item?.subtitle || ''}`
-      );
-      if (artistTokens.length > 0) {
-        const hasArtistOverlap = artistTokens.some((a) => cArtists.includes(a));
-        if (!hasArtistOverlap && !isExactOrSub) continue;
-      }
-
-      const cDur = Number(item?.more_info?.duration || item?.duration || 0);
-      // Note: Apple chart placeholder duration is 210s; otherwise allow +-90s for video intros while rejecting ringtones
-      if (
-        expectedDurationSec &&
-        expectedDurationSec > 30 &&
-        expectedDurationSec !== 210 &&
-        cDur > 0 &&
-        (cDur < 50 || Math.abs(cDur - expectedDurationSec) > 90)
-      ) {
+      if (!verifyStrictJioSaavnCandidate(item, title, artist, effectiveDuration, isVirtualChartId)) {
         continue;
       }
 
@@ -590,7 +786,9 @@ async function resolveSaavnStrictStream(
   return null;
 }
 
-async function probeStreamPlayable(
+const resolveSaavnStrictStream = findStrictJioSaavnMatch;
+
+export async function probeStreamPlayable(
   url: string,
   headers?: Record<string, string>,
   timeoutMs: number = 1600,
@@ -609,14 +807,24 @@ async function probeStreamPlayable(
       method: 'GET',
       headers: {
         ...(headers || {}),
-        Range: 'bytes=0-',
+        Range: 'bytes=0-1023',
       },
       signal: controller.signal,
     });
-    const ok = res.status === 200 || res.status === 206;
+    const status = res.status;
+    const contentType = (res.headers?.get('content-type') || '').toLowerCase();
     try { controller.abort(); } catch {}
-    if (ok) return 'ok';
-    if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+
+    if (status === 200 || status === 206) {
+      const validType =
+        !contentType ||
+        contentType.startsWith('audio/') ||
+        contentType.includes('video/mp4') ||
+        contentType.includes('application/octet-stream') ||
+        contentType.includes('mpegurl');
+      return validType ? 'ok' : 'blocked';
+    }
+    if (status === 401 || status === 403 || status === 404 || status === 410) {
       return 'blocked';
     }
     return 'unknown';
@@ -630,140 +838,256 @@ async function probeStreamPlayable(
   }
 }
 
-async function resolveYouTubeAudioDirect(
+interface InnerTubeClientProfile {
+  name: string;
+  ua: string;
+  extraHeaders?: Record<string, string>;
+  clientContext: Record<string, any>;
+}
+
+const ANDROID_VR_PLAYER_UA =
+  'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+
+function getInnerTubeProfiles(forceFallback: boolean): InnerTubeClientProfile[] {
+  const iosProfile: InnerTubeClientProfile = {
+    name: 'IOS',
+    ua: IOS_PLAYER_UA,
+    extraHeaders: {
+      'X-YouTube-Client-Name': '5',
+      'X-YouTube-Client-Version': '20.11.6',
+    },
+    clientContext: {
+      hl: 'en',
+      gl: 'IN',
+      clientName: 'IOS',
+      clientVersion: '20.11.6',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iOS',
+      osVersion: '18.1.22B83',
+    },
+  };
+
+  const android20: InnerTubeClientProfile = {
+    name: 'ANDROID_20',
+    ua: ANDROID_PLAYER_UA,
+    clientContext: {
+      hl: 'en',
+      gl: 'IN',
+      clientName: 'ANDROID',
+      clientVersion: '20.10.38',
+      osName: 'Android',
+      osVersion: '14',
+      userAgent: ANDROID_PLAYER_UA,
+      platform: 'MOBILE',
+      clientFormFactor: 'SMALL_FORM_FACTOR',
+      androidSdkVersion: 34,
+    },
+  };
+
+  const android21Ua =
+    'com.google.android.youtube/21.03.36(Linux; U; Android 16; en_US; SM-S908E Build/TP1A.220624.014) gzip';
+  const android21: InnerTubeClientProfile = {
+    name: 'ANDROID_21',
+    ua: android21Ua,
+    clientContext: {
+      hl: 'en',
+      gl: 'IN',
+      clientName: 'ANDROID',
+      clientVersion: '21.03.36',
+      osName: 'Android',
+      osVersion: '13',
+      userAgent: android21Ua,
+      platform: 'MOBILE',
+      clientFormFactor: 'SMALL_FORM_FACTOR',
+      androidSdkVersion: 36,
+    },
+  };
+
+  const androidVr: InnerTubeClientProfile = {
+    name: 'ANDROID_VR',
+    ua: ANDROID_VR_PLAYER_UA,
+    clientContext: {
+      hl: 'en',
+      gl: 'IN',
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.61.48',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      osName: 'Android',
+      osVersion: '12L',
+      androidSdkVersion: 32,
+      userAgent: ANDROID_VR_PLAYER_UA,
+    },
+  };
+
+  return forceFallback
+    ? [android20, androidVr, android21, iosProfile]
+    : [iosProfile, android20, android21, androidVr];
+}
+
+interface YouTubeDetailedResult {
+  verifiedAudio: ResolvedAudioStream | null;
+  unverifiedAudio: ResolvedAudioStream | null;
+  muxedFallbacks: ResolvedAudioStream[];
+  durationSec?: number;
+}
+
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+async function resolveYouTubeDirectDetailed(
   videoId: string,
   preferLowBitrate: boolean = false,
-  signal?: AbortSignal
-): Promise<ResolvedAudioStream | null> {
+  signal?: AbortSignal,
+  forceFallback: boolean = false
+): Promise<YouTubeDetailedResult> {
   const cleanId = normalizeCleanId(videoId);
-  if (!cleanId) return null;
-
-  // Strategy 1: iOS InnerTube client (~200ms response, direct unencrypted AAC/Opus audio-only formats)
-  try {
-    const iosPayload = {
-      videoId: cleanId,
-      context: {
-        client: {
-          hl: 'en',
-          gl: 'IN',
-          clientName: 'IOS',
-          clientVersion: '20.11.6',
-          deviceMake: 'Apple',
-          deviceModel: 'iPhone16,2',
-          osName: 'iOS',
-          osVersion: '18.1.22B83',
-        },
-      },
-    };
-
-    const iosRes = await fetchWithTimeout(
-      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': IOS_PLAYER_UA,
-          'X-YouTube-Client-Name': '5',
-          'X-YouTube-Client-Version': '20.11.6',
-        },
-        body: JSON.stringify(iosPayload),
-      },
-      3500,
-      signal
-    );
-
-    if (iosRes.ok) {
-      const data = await iosRes.json();
-      const picked = pickAudioOnlyFormat(
-        data?.streamingData?.adaptiveFormats || [],
-        data?.streamingData?.formats || [],
-        preferLowBitrate
-      );
-      if (picked?.url) {
-        return {
-          ...picked,
-          headers: { 'User-Agent': IOS_PLAYER_UA, Accept: '*/*' },
-          source: 'youtube_direct',
-        };
-      }
-    }
-  } catch (iosErr) {
-    if (!signal?.aborted) {
-      console.warn('[musicApi] IOS direct player resolution failed:', iosErr);
-    }
+  if (!cleanId) {
+    return { verifiedAudio: null, unverifiedAudio: null, muxedFallbacks: [] };
   }
 
-  if (signal?.aborted) return null;
+  const profiles = getInnerTubeProfiles(forceFallback);
+  const muxedFallbacks: ResolvedAudioStream[] = [];
+  const timedOutHosts = new Set<string>();
+  let unverifiedAudio: ResolvedAudioStream | null = null;
+  let durationSec: number | undefined;
 
-  // Strategy 2: Android client profile fallback
-  const androidVersions = [
-    { version: '20.10.38', osVersion: '14', sdk: 34, ua: ANDROID_PLAYER_UA },
-    {
-      version: '21.03.36',
-      osVersion: '13',
-      sdk: 36,
-      ua: 'com.google.android.youtube/21.03.36(Linux; U; Android 16; en_US; SM-S908E Build/TP1A.220624.014) gzip',
-    },
-  ];
-
-  for (const profile of androidVersions) {
-    if (signal?.aborted) return null;
+  for (const profile of profiles) {
+    if (signal?.aborted) break;
     try {
-      const androidPayload = {
-        videoId: cleanId,
-        context: {
-          client: {
-            hl: 'en',
-            gl: 'IN',
-            clientName: 'ANDROID',
-            clientVersion: profile.version,
-            osName: 'Android',
-            osVersion: profile.osVersion,
-            userAgent: profile.ua,
-            platform: 'MOBILE',
-            clientFormFactor: 'SMALL_FORM_FACTOR',
-            androidSdkVersion: profile.sdk,
-          },
-        },
-      };
-
-      const androidRes = await fetchWithTimeout(
+      const res = await fetchWithTimeout(
         'https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json',
         {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'User-Agent': profile.ua,
+            ...(profile.extraHeaders || {}),
           },
-          body: JSON.stringify(androidPayload),
+          body: JSON.stringify({
+            videoId: cleanId,
+            context: { client: profile.clientContext },
+          }),
         },
-        3500,
+        3200,
         signal
       );
 
-      if (androidRes.ok) {
-        const data = await androidRes.json();
-        const picked = pickAudioOnlyFormat(
-          data?.streamingData?.adaptiveFormats || [],
-          data?.streamingData?.formats || [],
-          preferLowBitrate
-        );
-        if (picked?.url) {
-          return {
-            ...picked,
-            headers: { 'User-Agent': profile.ua, Accept: '*/*' },
-            source: 'youtube_direct',
-          };
+      if (!res.ok) continue;
+      const data = await res.json();
+
+      if (!durationSec) {
+        const parsedDur = Number(data?.videoDetails?.lengthSeconds || 0);
+        if (parsedDur > 0) {
+          durationSec = parsedDur;
+          knownVideoDurationCache.set(cleanId, parsedDur);
+          const existingMeta = trackMetadataCache.get(cleanId);
+          if (existingMeta && (!existingMeta.duration || existingMeta.duration <= 0)) {
+            trackMetadataCache.set(cleanId, { ...existingMeta, duration: parsedDur });
+          }
         }
       }
-    } catch (androidErr) {
+
+      const playability = data?.playabilityStatus?.status;
+      if (playability && playability !== 'OK' && !data?.streamingData) {
+        continue;
+      }
+
+      const matchedHeaders: Record<string, string> = {
+        'User-Agent': profile.ua,
+        Accept: '*/*',
+      };
+
+      const { audioCandidates, muxedCandidates } = pickOrderedAudioCandidates(
+        data?.streamingData?.adaptiveFormats || [],
+        data?.streamingData?.formats || [],
+        preferLowBitrate,
+        data?.streamingData?.hlsManifestUrl,
+        forceFallback
+      );
+
+      for (const mf of muxedCandidates) {
+        muxedFallbacks.push({
+          url: mf.url,
+          headers: matchedHeaders,
+          bitrateKbps: mf.bitrateKbps,
+          mimeType: mf.mimeType,
+          source: 'youtube_direct',
+        });
+      }
+
+      // Per-format probe waterfall within this client (never quit if #1 itag 403s)
+      for (const cand of audioCandidates) {
+        if (signal?.aborted) break;
+        const host = safeHostname(cand.url);
+        if (host && timedOutHosts.has(host)) {
+          if (!unverifiedAudio) {
+            unverifiedAudio = {
+              url: cand.url,
+              headers: matchedHeaders,
+              bitrateKbps: cand.bitrateKbps,
+              mimeType: cand.mimeType,
+              source: 'youtube_direct',
+            };
+          }
+          continue;
+        }
+        const probe = await probeStreamPlayable(cand.url, matchedHeaders, 1400, signal);
+        if (probe === 'ok') {
+          return {
+            verifiedAudio: {
+              url: cand.url,
+              headers: matchedHeaders,
+              bitrateKbps: cand.bitrateKbps,
+              mimeType: cand.mimeType,
+              source: 'youtube_direct',
+            },
+            unverifiedAudio,
+            muxedFallbacks,
+            durationSec,
+          };
+        }
+        if (probe === 'unknown') {
+          if (host) timedOutHosts.add(host);
+          if (!unverifiedAudio) {
+            unverifiedAudio = {
+              url: cand.url,
+              headers: matchedHeaders,
+              bitrateKbps: cand.bitrateKbps,
+              mimeType: cand.mimeType,
+              source: 'youtube_direct',
+            };
+          }
+        }
+      }
+    } catch (err) {
       if (!signal?.aborted) {
-        console.warn(`[musicApi] Android (${profile.version}) player resolution failed:`, androidErr);
+        console.warn(`[musicApi] ${profile.name} player resolution failed:`, err);
       }
     }
   }
 
-  return null;
+  return { verifiedAudio: null, unverifiedAudio, muxedFallbacks, durationSec };
+}
+
+async function resolveYouTubeAudioDirect(
+  videoId: string,
+  preferLowBitrate: boolean = false,
+  signal?: AbortSignal
+): Promise<ResolvedAudioStream | null> {
+  const detailed = await resolveYouTubeDirectDetailed(videoId, preferLowBitrate, signal, false);
+  if (detailed.verifiedAudio) return detailed.verifiedAudio;
+  for (const mf of detailed.muxedFallbacks) {
+    const probe = await probeStreamPlayable(mf.url, mf.headers, 1500, signal);
+    if (probe === 'ok') return mf;
+  }
+  return detailed.unverifiedAudio || detailed.muxedFallbacks[0] || null;
 }
 
 export const resolveAudioStreamDirect = async (
@@ -814,18 +1138,25 @@ async function resolveStreamUncached(
   const meta = trackMetadataCache.get(cleanId) || trackMetadataCache.get(id);
   const title = options.title || meta?.title || '';
   const artist = options.artist || meta?.artist || '';
-  const duration = options.duration || meta?.duration;
+  const duration = options.duration || meta?.duration || knownVideoDurationCache.get(cleanId);
   const preferLowBitrate = options.preferLowBitrate === true;
+  const forceFallback = options.forceFallback === true;
   const signal = options.signal;
 
   const isVirtualChartId = id.startsWith('chart_') || id.startsWith('new_release_');
-  const saavnPromise: Promise<ResolvedAudioStream | null> = title
-    ? resolveSaavnStrictStream(title, artist, duration, preferLowBitrate, signal)
-    : Promise.resolve(null);
 
   if (isVirtualChartId) {
-    const saavnChartStream = await saavnPromise;
-    if (saavnChartStream) return saavnChartStream;
+    if (title) {
+      const saavnChartStream = await findStrictJioSaavnMatch(
+        title,
+        artist,
+        duration,
+        preferLowBitrate,
+        signal,
+        true
+      );
+      if (saavnChartStream) return saavnChartStream;
+    }
     if (meta) {
       const resolvedMeta = await resolveTrackForPlayback(meta);
       if (resolvedMeta?.id && resolvedMeta.id !== id) {
@@ -840,13 +1171,17 @@ async function resolveStreamUncached(
     return null;
   }
 
-  // Launch direct YouTube audio-only resolver + fast 2.5s slow-connection fallback check
-  const ytPromise = resolveYouTubeAudioDirect(cleanId, preferLowBitrate, signal);
+  // Primary stage: exact YouTube videoId with per-format & multi-client probe waterfall
+  const ytDetailedPromise = resolveYouTubeDirectDetailed(
+    cleanId,
+    preferLowBitrate,
+    signal,
+    forceFallback
+  );
 
-  // Race YT against a 2.5s fast-fallback threshold when a Saavn studio stream may already be ready
   let slowTimerId: ReturnType<typeof setTimeout> | null = null;
-  const ytWinner = await Promise.race<ResolvedAudioStream | null | 'slow'>([
-    ytPromise,
+  const ytOutcome = await Promise.race<YouTubeDetailedResult | 'slow'>([
+    ytDetailedPromise,
     new Promise<'slow'>((resolve) => {
       slowTimerId = setTimeout(() => resolve('slow'), FAST_FALLBACK_THRESHOLD_MS);
     }),
@@ -855,80 +1190,89 @@ async function resolveStreamUncached(
 
   if (signal?.aborted) return null;
 
-  let unverifiedYtStream: ResolvedAudioStream | null = null;
-
-  if (ytWinner && ytWinner !== 'slow') {
-    const probe = await probeStreamPlayable(ytWinner.url, ytWinner.headers, 1400, signal);
-    if (signal?.aborted) return null;
-    if (probe === 'ok') {
-      return ytWinner;
-    }
-    if (probe === 'unknown') {
-      unverifiedYtStream = ytWinner;
-    }
+  // Healthy YouTube audio-only stream ALWAYS wins for an exact YouTube videoId
+  if (ytOutcome !== 'slow' && ytOutcome.verifiedAudio) {
+    return ytOutcome.verifiedAudio;
   }
 
-  // If YT was blocked (403), slow (>2.5s), or failed: use strict-matched lightweight Saavn audio immediately
-  const saavnStream = await saavnPromise;
-  if (signal?.aborted) return null;
-  if (saavnStream) {
-    const saavnProbe = await probeStreamPlayable(saavnStream.url, saavnStream.headers, 1500, signal);
+  const ytDuration = ytOutcome !== 'slow' ? ytOutcome.durationSec : undefined;
+
+  // Secondary stage: ONLY if YouTube failed/blocked across audio formats OR stalled >2.5s
+  // try strictly verified JioSaavn studio audio (guaranteed matching artist + no covers + tight duration)
+  if (title) {
+    const saavnStream = await findStrictJioSaavnMatch(
+      title,
+      artist,
+      ytDuration || duration,
+      preferLowBitrate,
+      signal,
+      false
+    );
     if (signal?.aborted) return null;
-    if (saavnProbe === 'ok' || saavnProbe === 'unknown') {
-      return saavnStream;
-    }
-    // Automatic fast-fallback to lighter 96kbps AAC if 160kbps CDN edge failed
-    if (!preferLowBitrate && saavnStream.url.includes('_160.mp4')) {
-      const url96 = saavnStream.url.replace('_160.mp4', '_96.mp4');
-      const probe96 = await probeStreamPlayable(url96, saavnStream.headers, 1500, signal);
+
+    if (saavnStream) {
+      const saavnProbe = await probeStreamPlayable(saavnStream.url, saavnStream.headers, 1500, signal);
       if (signal?.aborted) return null;
-      if (probe96 === 'ok' || probe96 === 'unknown') {
-        return { ...saavnStream, url: url96, bitrateKbps: 96 };
+      if (saavnProbe === 'ok' || saavnProbe === 'unknown') {
+        return saavnStream;
+      }
+      if (!preferLowBitrate && saavnStream.url.includes('_160.mp4')) {
+        const url96 = saavnStream.url.replace('_160.mp4', '_96.mp4');
+        const probe96 = await probeStreamPlayable(url96, saavnStream.headers, 1500, signal);
+        if (signal?.aborted) return null;
+        if (probe96 === 'ok' || probe96 === 'unknown') {
+          return { ...saavnStream, url: url96, bitrateKbps: 96 };
+        }
       }
     }
   }
 
   if (signal?.aborted) return null;
 
-  // If YouTube finished slightly after the 2.5s slow mark, verify & use it now
-  if (ytWinner === 'slow') {
+  // Await remaining YouTube detail if it crossed 2.5s slow threshold
+  let detailed: YouTubeDetailedResult | null = ytOutcome !== 'slow' ? ytOutcome : null;
+  if (ytOutcome === 'slow') {
     let lateTimerId: ReturnType<typeof setTimeout> | null = null;
-    const lateYt = await Promise.race([
-      ytPromise,
+    detailed = await Promise.race<YouTubeDetailedResult | null>([
+      ytDetailedPromise,
       new Promise<null>((resolve) => {
-        lateTimerId = setTimeout(() => resolve(null), 2000);
+        lateTimerId = setTimeout(() => resolve(null), 4500);
       }),
     ]);
     if (lateTimerId) clearTimeout(lateTimerId);
     if (signal?.aborted) return null;
-    if (lateYt) {
-      const probe = await probeStreamPlayable(lateYt.url, lateYt.headers, 1400, signal);
-      if (signal?.aborted) return null;
-      if (probe === 'ok') return lateYt;
-      if (probe === 'unknown' && !unverifiedYtStream) unverifiedYtStream = lateYt;
+    if (detailed?.verifiedAudio) {
+      return detailed.verifiedAudio;
     }
   }
-
-  if (signal?.aborted) return null;
 
   // Fallback to Vercel backend
   const backendStream = await fetchBackendStream(cleanId, signal);
   if (signal?.aborted) return null;
-  if (backendStream) return backendStream;
-
-  // Last fallback: try ultra-lightweight audio-only if standard failed, or return unverified YT URL
-  if (!preferLowBitrate && !signal?.aborted) {
-    const lowYt = await resolveYouTubeAudioDirect(cleanId, true, signal);
+  if (backendStream) {
+    const backendProbe = await probeStreamPlayable(backendStream.url, backendStream.headers, 1500, signal);
     if (signal?.aborted) return null;
-    if (lowYt) {
-      const probe = await probeStreamPlayable(lowYt.url, lowYt.headers, 1400, signal);
-      if (signal?.aborted) return null;
-      if (probe === 'ok') return lowYt;
-      if (!unverifiedYtStream) unverifiedYtStream = lowYt;
+    if (backendProbe === 'ok' || backendProbe === 'unknown') {
+      return backendStream;
     }
   }
 
-  return unverifiedYtStream;
+  // Explicit progressive itag 18 fallback when audio-only adaptive streams all failed/403
+  let unverifiedMuxed: ResolvedAudioStream | null = null;
+  if (detailed?.muxedFallbacks && detailed.muxedFallbacks.length > 0) {
+    for (const mf of detailed.muxedFallbacks) {
+      if (signal?.aborted) return null;
+      const probe = await probeStreamPlayable(mf.url, mf.headers, 1500, signal);
+      if (probe === 'ok') {
+        return mf;
+      }
+      if (probe === 'unknown' && !unverifiedMuxed) {
+        unverifiedMuxed = mf;
+      }
+    }
+  }
+
+  return detailed?.unverifiedAudio || unverifiedMuxed || null;
 }
 
 export async function getResolvedStreamInfo(

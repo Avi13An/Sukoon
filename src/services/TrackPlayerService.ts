@@ -588,8 +588,9 @@ export function startStallWatchdog(trackId?: string) {
       hasAttemptedStallRefresh = true;
       showToast('Slow network — switching to lighter audio stream...', 'info');
       try {
-        console.log(`[TrackPlayer] Watchdog attempting low-bitrate fresh stream for: ${targetId}`);
+        console.log(`[TrackPlayer] Watchdog attempting fallback stream for: ${targetId}`);
         invalidateStreamCache(targetId);
+        await AudioCacheService.deleteCachedTrack(targetId);
         const freshStream = currentTrack
           ? await getResolvedStreamInfo(targetId, {
               title: currentTrack.title,
@@ -597,6 +598,7 @@ export function startStallWatchdog(trackId?: string) {
               duration: currentTrack.duration,
               bypassCache: true,
               preferLowBitrate: true,
+              forceFallback: true,
             })
           : null;
 
@@ -634,7 +636,7 @@ export function startStallWatchdog(trackId?: string) {
 
 export async function resolveStreamInfo(
   track: TrackMetadata,
-  options: { bypassCache?: boolean; preferLowBitrate?: boolean; signal?: AbortSignal } = {}
+  options: { bypassCache?: boolean; preferLowBitrate?: boolean; forceFallback?: boolean; signal?: AbortSignal } = {}
 ): Promise<ResolvedAudioStream | null> {
   let currentTarget = track;
   registerTrackMetadata(track);
@@ -650,10 +652,12 @@ export async function resolveStreamInfo(
     return { url: localDownloadUri, source: 'fallback' };
   }
 
-  // 2. Background AudioCacheService cached file:// URI (0ms instant playback)
-  const cachedUri = await AudioCacheService.getCachedUri(currentTarget.id);
-  if (cachedUri) {
-    return { url: cachedUri, source: 'fallback' };
+  // 2. Background AudioCacheService cached file:// URI (0ms instant playback unless bypassing bad cache)
+  if (!options.bypassCache) {
+    const cachedUri = await AudioCacheService.getCachedUri(currentTarget.id);
+    if (cachedUri) {
+      return { url: cachedUri, source: 'fallback' };
+    }
   }
 
   // 3. Direct non-expired URL on track (skip stale googlevideo.com and dead invidious proxies)
@@ -673,6 +677,7 @@ export async function resolveStreamInfo(
       duration: currentTarget.duration,
       bypassCache: options.bypassCache,
       preferLowBitrate: options.preferLowBitrate,
+      forceFallback: options.forceFallback,
       signal: options.signal,
     });
     if (stream?.url && (stream.url.startsWith('http') || stream.url.startsWith('file://'))) {
@@ -1279,26 +1284,28 @@ export async function setupPlayer(): Promise<boolean> {
         }
       });
 
-      // 4. Playback error recovery: invalidate stale URL and try lightweight fallback once before skipping
+      // 4. Playback error recovery: invalidate stale URL/cached file and try alternate fallback once before skipping
       TrackPlayer.addEventListener(Event.PlaybackError, async (error: any) => {
         console.warn('[TrackPlayer] Playback error encountered:', error);
         clearStallWatchdog();
         const failedId = currentTrack?.id;
         if (failedId) {
           invalidateStreamCache(failedId);
+          await AudioCacheService.deleteCachedTrack(failedId);
         }
 
         if (currentTrack && failedId && lastFailedTrackId !== failedId) {
           lastFailedTrackId = failedId;
           retryCount = 1;
           try {
-            showToast('Switching to fast audio stream...', 'info');
+            showToast('Switching to alternate audio stream...', 'info');
             const fallbackStream = await getResolvedStreamInfo(failedId, {
               title: currentTrack.title,
               artist: currentTrack.artist,
               duration: currentTrack.duration,
               bypassCache: true,
               preferLowBitrate: true,
+              forceFallback: true,
             });
             if (fallbackStream?.url && currentTrack?.id === failedId) {
               const formatted = formatForTrackPlayer(currentTrack, fallbackStream);
@@ -1311,7 +1318,7 @@ export async function setupPlayer(): Promise<boolean> {
               return;
             }
           } catch (recoveryErr) {
-            console.warn('[TrackPlayer] PlaybackError low-bitrate recovery failed:', recoveryErr);
+            console.warn('[TrackPlayer] PlaybackError alternate fallback recovery failed:', recoveryErr);
           }
         }
 
@@ -1445,9 +1452,11 @@ export function formatForTrackPlayer(
 
   const defaultUa = normalizedUrl.includes('c=IOS')
     ? 'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)'
-    : normalizedUrl.includes('c=ANDROID')
-      ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip'
-      : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+    : normalizedUrl.includes('c=ANDROID_VR')
+      ? 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
+      : normalizedUrl.includes('c=ANDROID')
+        ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip'
+        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
   const headers = streamObj?.headers || {
     'User-Agent': matchedUA || defaultUa,
