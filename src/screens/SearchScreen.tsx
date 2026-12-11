@@ -17,8 +17,9 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { searchTracks, getSearchSuggestions, getAudioStream } from '../services/musicApi';
-import { TrackMetadata, getRecentSearches, saveRecentSearch, clearRecentSearches } from '../utils/storage';
+import { searchTracks, getSearchSuggestions, getAudioStream, registerTrackMetadata } from '../services/musicApi';
+import * as AudioCacheService from '../services/AudioCacheService';
+import { TrackMetadata, getRecentSearches, saveRecentSearch, clearRecentSearches, getDownloadedTracks } from '../utils/storage';
 import { playTrack, setupPlayer } from '../services/TrackPlayerService';
 import TrackPlayer, { Event, PlaybackState } from '@rntp/player';
 import { hostSyncSession, inviteToSync } from '../services/syncService';
@@ -194,18 +195,28 @@ export function SearchScreen() {
         await setupPlayer();
       }
 
-      // Must resolve stream URL first
-      const streamResult = await getAudioStream(safeTrack.id);
+      registerTrackMetadata(safeTrack);
 
-      // Handle both string and { url: string } formats defensively
-      let resolvedUrl: string | null = null;
-      if (typeof streamResult === 'string') {
-        resolvedUrl = streamResult;
-      } else if (streamResult && typeof (streamResult as any).url === 'string') {
-        resolvedUrl = (streamResult as any).url;
+      // Check permanent local downloads and background audio cache first for instant playback
+      const downloaded = getDownloadedTracks().find((d) => d.id === safeTrack.id);
+      let resolvedUrl: string | null =
+        downloaded?.localUri || (await AudioCacheService.getCachedUri(safeTrack.id));
+
+      if (!resolvedUrl) {
+        const streamResult = await getAudioStream(safeTrack.id, {
+          title: safeTrack.title,
+          artist: safeTrack.artist,
+          duration: safeTrack.duration,
+        });
+
+        if (typeof streamResult === 'string') {
+          resolvedUrl = streamResult;
+        } else if (streamResult && typeof (streamResult as any).url === 'string') {
+          resolvedUrl = (streamResult as any).url;
+        }
       }
-      
-      if (!resolvedUrl || !resolvedUrl.startsWith('http')) {
+
+      if (!resolvedUrl || (!resolvedUrl.startsWith('http') && !resolvedUrl.startsWith('file://'))) {
         setLoadingTrackId(null);
         Alert.alert('Stream Error', 'Could not resolve audio stream for this song.');
         return;

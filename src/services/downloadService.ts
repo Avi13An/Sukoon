@@ -1,5 +1,6 @@
 import * as FileSystem from 'expo-file-system/legacy';
-import { getAudioStream } from './musicApi';
+import { getResolvedStreamInfo } from './musicApi';
+import * as AudioCacheService from './AudioCacheService';
 import { 
   TrackMetadata, 
   DownloadedTrack, 
@@ -37,15 +38,47 @@ export async function downloadTrack(
       return fileUri;
     }
 
-    const streamUrl = track.url || await getAudioStream(track.id);
-    if (!streamUrl) {
+    // Fast-path: if track is already pre-cached cleanly on disk, promote copy directly without re-downloading
+    const cachedUri = await AudioCacheService.getCachedUri(track.id);
+    if (cachedUri) {
+      await FileSystem.copyAsync({ from: cachedUri, to: fileUri });
+      const cachedInfo = await FileSystem.getInfoAsync(fileUri);
+      const cachedSize = (cachedInfo as any)?.size || undefined;
+      const downloadedItem: DownloadedTrack = {
+        ...track,
+        localUri: fileUri,
+        downloadedAt: Date.now(),
+        sizeBytes: cachedSize,
+      };
+      saveDownloadedTrack(downloadedItem);
+      if (onProgress) onProgress(1.0);
+      return fileUri;
+    }
+
+    const reusableHttpUrl =
+      track.url &&
+      track.url.startsWith('http') &&
+      !track.url.includes('googlevideo.com') &&
+      !track.url.includes('invidious.f5.si')
+        ? track.url
+        : null;
+
+    const streamInfo = reusableHttpUrl
+      ? { url: reusableHttpUrl, headers: undefined }
+      : await getResolvedStreamInfo(track.id, {
+          title: track.title,
+          artist: track.artist,
+          duration: track.duration,
+        });
+
+    if (!streamInfo?.url) {
       throw new Error(`Failed to resolve audio stream for track: ${track.id}`);
     }
 
     const downloadResumable = FileSystem.createDownloadResumable(
-      streamUrl,
+      streamInfo.url,
       fileUri,
-      {},
+      streamInfo.headers ? { headers: streamInfo.headers } : {},
       (downloadProgress) => {
         const totalExpected = downloadProgress.totalBytesExpectedToWrite;
         if (totalExpected > 0) {
@@ -58,7 +91,7 @@ export async function downloadTrack(
     );
 
     const result = await downloadResumable.downloadAsync();
-    if (!result || result.status !== 200) {
+    if (!result || result.status < 200 || result.status >= 300) {
       throw new Error(`Download failed with HTTP status: ${result?.status || 'unknown'}`);
     }
 
