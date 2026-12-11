@@ -20,6 +20,8 @@ export interface ResolvedAudioStream {
   mimeType?: string;
   itag?: number;
   isAdaptive?: boolean;
+  requiresBoundedChunks?: boolean;
+  contentLength?: number;
   source: 'youtube_direct' | 'saavn' | 'backend' | 'fallback';
 }
 
@@ -261,7 +263,17 @@ function pickOrderedAudioCandidates(
   const seenUrls = new Set<string>();
   const ordered: StreamFormatCandidate[] = [];
 
-  // 1. Progressive MP4 streams (itag 18 first) - full unbounded ExoPlayer compatibility when available
+  // 1. HLS manifest (iOS/Safari native segmented streaming without 403 unbounded byte-range blocks)
+  if (typeof hlsManifestUrl === 'string' && hlsManifestUrl.startsWith('http') && !seenUrls.has(hlsManifestUrl)) {
+    seenUrls.add(hlsManifestUrl);
+    ordered.push({
+      url: hlsManifestUrl,
+      mimeType: 'application/x-mpegURL',
+      isAdaptive: false,
+    });
+  }
+
+  // 2. Progressive MP4 streams (itag 18 first) - full unbounded ExoPlayer compatibility when available
   const validMuxed = (Array.isArray(formats) ? formats : []).filter(
     (f: any) =>
       f &&
@@ -286,16 +298,6 @@ function pickOrderedAudioCandidates(
         isAdaptive: false,
       });
     }
-  }
-
-  // 2. HLS manifest (iOS/Safari native segmented streaming without 403 byte-range blocks)
-  if (typeof hlsManifestUrl === 'string' && hlsManifestUrl.startsWith('http') && !seenUrls.has(hlsManifestUrl)) {
-    seenUrls.add(hlsManifestUrl);
-    ordered.push({
-      url: hlsManifestUrl,
-      mimeType: 'application/x-mpegURL',
-      isAdaptive: false,
-    });
   }
 
   if (excludeAdaptive) {
@@ -826,6 +828,111 @@ function parseTotalBytesFromHeaders(res: Response, url: string): number {
   return 0;
 }
 
+function extractFirstHlsEntryUri(manifestText: string, manifestUrl: string): string | null {
+  try {
+    const lines = (manifestText || '').split(/\r?\n/);
+    // Prefer dedicated audio rendition URI in master playlist if present
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line)) {
+        const uriMatch = line.match(/URI="([^"]+)"/i);
+        if (uriMatch?.[1]) {
+          return new URL(uriMatch[1], manifestUrl).href;
+        }
+      }
+    }
+    // Otherwise pick first non-comment URI line (variant playlist or first media segment)
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      return new URL(line, manifestUrl).href;
+    }
+  } catch {}
+  return null;
+}
+
+async function probeHlsManifest(
+  manifestUrl: string,
+  headers?: Record<string, string>,
+  timeoutMs: number = 2800,
+  externalSignal?: AbortSignal
+): Promise<'ok' | 'blocked' | 'unknown'> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) return 'unknown';
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(manifestUrl, {
+      method: 'GET',
+      headers: { ...(headers || {}) },
+      signal: controller.signal,
+    });
+    if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+      return 'blocked';
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return 'unknown';
+    }
+    const text = await res.text();
+    if (!text.includes('#EXTM3U')) {
+      return 'blocked';
+    }
+
+    let nextUri = extractFirstHlsEntryUri(text, res.url || manifestUrl);
+    if (!nextUri) {
+      return 'ok';
+    }
+
+    // If master playlist points to a variant playlist, traverse one hop to its first media segment
+    if (text.includes('#EXT-X-STREAM-INF') || text.includes('#EXT-X-MEDIA:') || nextUri.includes('.m3u8')) {
+      const varRes = await fetch(nextUri, {
+        method: 'GET',
+        headers: { ...(headers || {}) },
+        signal: controller.signal,
+      });
+      if (varRes.status === 401 || varRes.status === 403 || varRes.status === 404 || varRes.status === 410) {
+        return 'blocked';
+      }
+      if (varRes.ok) {
+        const varText = await varRes.text();
+        if (!varText.includes('#EXTM3U')) return 'blocked';
+        const segUri = extractFirstHlsEntryUri(varText, varRes.url || nextUri);
+        if (!segUri) return 'ok';
+        nextUri = segUri;
+      } else {
+        return 'unknown';
+      }
+    }
+
+    // Probe the first media segment (.ts/.m4s) directly without hitting 2MB range limits
+    const segRes = await fetch(nextUri, {
+      method: 'GET',
+      headers: { ...(headers || {}), Range: 'bytes=0-65535' },
+      signal: controller.signal,
+    });
+    const segStatus = segRes.status;
+    try { segRes.body?.cancel?.().catch(() => {}); } catch {}
+    if (segStatus === 401 || segStatus === 403 || segStatus === 404 || segStatus === 410) {
+      return 'blocked';
+    }
+    if (segStatus === 200 || segStatus === 206) {
+      return 'ok';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    clearTimeout(timerId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 export async function probeStreamPlayable(
   url: string,
   headers?: Record<string, string>,
@@ -834,6 +941,10 @@ export async function probeStreamPlayable(
 ): Promise<'ok' | 'blocked' | 'unknown'> {
   if (!url || !url.startsWith('http')) return 'blocked';
   if (externalSignal?.aborted) return 'unknown';
+
+  if (url.toLowerCase().includes('.m3u8') || url.includes('/api/manifest/')) {
+    return probeHlsManifest(url, headers, timeoutMs, externalSignal);
+  }
 
   const headController = new AbortController();
   const midController = new AbortController();
@@ -1271,6 +1382,147 @@ export const resolveAudioStreamDirect = async (
   const res = await resolveYouTubeAudioDirect(videoId, preferLowBitrate);
   return res?.url || null;
 };
+
+/**
+ * Resolves a YouTube audio stream whose first 512 KB chunk (`Range: bytes=0-524287`) is probe-verified HTTP 200/206,
+ * used by AudioCacheService when unbounded `Range: bytes=0-` is blocked (`403`) on non-JioSaavn tracks.
+ */
+export async function resolveYouTubeBoundedStream(
+  videoId: string,
+  preferLowBitrate: boolean = false,
+  signal?: AbortSignal,
+  skipClientName?: string
+): Promise<ResolvedAudioStream | null> {
+  const cleanId = normalizeCleanId(videoId);
+  if (!cleanId) return null;
+
+  const profiles = getInnerTubeProfiles(false).filter(
+    (p) =>
+      (p.name === 'IOS' || p.name === 'ANDROID_20' || p.name === 'iOS_LEGACY') &&
+      p.name !== skipClientName
+  );
+  const mp4Itags = preferLowBitrate ? [139, 140] : [140, 139];
+  const webmItags = preferLowBitrate ? [249, 250, 251] : [251, 250, 249];
+  const timedOutHosts = new Set<string>();
+  const webmFallbacks: Array<{ fmt: any; matchedHeaders: Record<string, string> }> = [];
+
+  const tryProbeBoundedFormat = async (
+    fmt: any,
+    matchedHeaders: Record<string, string>
+  ): Promise<ResolvedAudioStream | null> => {
+    const host = safeHostname(fmt.url);
+    if (host && timedOutHosts.has(host)) return null;
+
+    const cController = new AbortController();
+    const onAbort = () => cController.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timerId = setTimeout(() => cController.abort(), 2500);
+    try {
+      const probe = await fetch(fmt.url, {
+        method: 'GET',
+        headers: { ...matchedHeaders, Range: 'bytes=0-524287' },
+        signal: cController.signal,
+      });
+      const status = probe.status;
+      const ct = (probe.headers?.get('content-type') || '').toLowerCase();
+      const cr = probe.headers?.get('content-range') || '';
+      const crLen = Number((cr.match(/\/(\d+)\s*$/) || [])[1] || fmt.contentLength || 0);
+      try { probe.body?.cancel?.().catch(() => {}); } catch {}
+      try { cController.abort(); } catch {}
+
+      if (
+        (status === 200 || status === 206) &&
+        (!ct || ct.startsWith('audio/') || ct.includes('video/mp4') || ct.includes('application/octet-stream'))
+      ) {
+        return {
+          url: fmt.url,
+          headers: matchedHeaders,
+          bitrateKbps: fmt.bitrate ? Math.round(Number(fmt.bitrate) / 1000) : undefined,
+          mimeType: fmt.mimeType?.split(';')[0] || 'audio/mp4',
+          itag: fmt.itag,
+          isAdaptive: fmt.itag !== 18,
+          requiresBoundedChunks: true,
+          contentLength: crLen > 0 ? crLen : undefined,
+          source: 'youtube_direct',
+        };
+      }
+    } catch {
+      if (host && !signal?.aborted) timedOutHosts.add(host);
+    } finally {
+      clearTimeout(timerId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    return null;
+  };
+
+  for (const profile of profiles) {
+    if (signal?.aborted) break;
+    try {
+      const res = await fetchWithTimeout(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': profile.ua,
+            ...(profile.extraHeaders || {}),
+          },
+          body: JSON.stringify({
+            videoId: cleanId,
+            context: { client: profile.clientContext },
+          }),
+        },
+        3000,
+        signal
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+
+      const parsedDur = Number(data?.videoDetails?.lengthSeconds || 0);
+      if (parsedDur > 0) {
+        knownVideoDurationCache.set(cleanId, parsedDur);
+      }
+
+      const adaptive = Array.isArray(data?.streamingData?.adaptiveFormats)
+        ? data.streamingData.adaptiveFormats
+        : [];
+      const formats = Array.isArray(data?.streamingData?.formats)
+        ? data.streamingData.formats
+        : [];
+
+      const matchedHeaders: Record<string, string> = {
+        'User-Agent': profile.ua,
+        Accept: '*/*',
+      };
+
+      const mp4Formats = [
+        ...formats.filter((f: any) => f?.itag === 18 && typeof f.url === 'string' && f.url.startsWith('http')),
+        ...mp4Itags
+          .map((it) => adaptive.find((f: any) => f?.itag === it && typeof f.url === 'string' && f.url.startsWith('http')))
+          .filter(Boolean),
+      ];
+
+      for (const fmt of mp4Formats) {
+        if (signal?.aborted) break;
+        const hit = await tryProbeBoundedFormat(fmt, matchedHeaders);
+        if (hit) return hit;
+      }
+
+      for (const it of webmItags) {
+        const wFmt = adaptive.find((f: any) => f?.itag === it && typeof f.url === 'string' && f.url.startsWith('http'));
+        if (wFmt) webmFallbacks.push({ fmt: wFmt, matchedHeaders });
+      }
+    } catch {}
+  }
+
+  // Fallback to WebM adaptive audio only if no M4A/MP4 candidate succeeded across profiles
+  for (const { fmt, matchedHeaders } of webmFallbacks) {
+    if (signal?.aborted) break;
+    const hit = await tryProbeBoundedFormat(fmt, matchedHeaders);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 async function fetchBackendStream(
   cleanId: string,

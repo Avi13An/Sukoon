@@ -697,6 +697,25 @@ export async function resolveStreamInfo(
     }
   } catch {}
 
+  // 5. Fallback for non-JioSaavn YouTube tracks lacking HLS / unbounded streams:
+  // buffer bounded byte-range chunks locally and hand the local file:// URI to ExoPlayer.
+  if (!options.signal?.aborted) {
+    try {
+      const buffered = await AudioCacheService.cacheBoundedStreamForPlayback(
+        currentTarget,
+        options.signal,
+        options.preferLowBitrate
+      );
+      if (buffered?.url) {
+        return {
+          url: buffered.url,
+          mimeType: buffered.mimeType || 'audio/mp4',
+          source: 'fallback',
+        };
+      }
+    } catch {}
+  }
+
   return null;
 }
 
@@ -1318,7 +1337,7 @@ export async function setupPlayer(): Promise<boolean> {
                   currentResolvedStream.url.includes('googlevideo.com') &&
                   !currentResolvedStream.url.includes('itag=18')
               );
-            const fallbackStream = await getResolvedStreamInfo(failedId, {
+            let fallbackStream = await getResolvedStreamInfo(failedId, {
               title: currentTrack.title,
               artist: currentTrack.artist,
               duration: currentTrack.duration,
@@ -1329,6 +1348,20 @@ export async function setupPlayer(): Promise<boolean> {
               excludeItags: currentResolvedStream?.itag ? [currentResolvedStream.itag] : undefined,
               excludeSources: currentResolvedStream?.source === 'saavn' ? ['saavn'] : undefined,
             });
+            if (!fallbackStream?.url && !currentResolvedStream?.url?.startsWith('file://')) {
+              const buffered = await AudioCacheService.cacheBoundedStreamForPlayback(
+                currentTrack,
+                undefined,
+                !failedWasAdaptive
+              );
+              if (buffered?.url) {
+                fallbackStream = {
+                  url: buffered.url,
+                  mimeType: buffered.mimeType || 'audio/mp4',
+                  source: 'fallback',
+                };
+              }
+            }
             if (fallbackStream?.url && currentTrack?.id === failedId) {
               currentResolvedStream = fallbackStream;
               const formatted = formatForTrackPlayer(currentTrack, fallbackStream);
