@@ -111,6 +111,7 @@ let currentTrack: TrackMetadata | null = null;
 const playedTrackIds = new Set<string>();
 const queueListeners: Array<(queue: TrackMetadata[]) => void> = [];
 let lastFailedTrackId: string | null = null;
+let currentResolvedStream: ResolvedAudioStream | null = null;
 let retryCount = 0;
 
 export function getCurrentTrack(): TrackMetadata | null {
@@ -591,18 +592,29 @@ export function startStallWatchdog(trackId?: string) {
         console.log(`[TrackPlayer] Watchdog attempting fallback stream for: ${targetId}`);
         invalidateStreamCache(targetId);
         await AudioCacheService.deleteCachedTrack(targetId);
+        const failedWasAdaptive =
+          currentResolvedStream?.isAdaptive === true ||
+          Boolean(
+            currentResolvedStream?.url &&
+              currentResolvedStream.url.includes('googlevideo.com') &&
+              !currentResolvedStream.url.includes('itag=18')
+          );
         const freshStream = currentTrack
           ? await getResolvedStreamInfo(targetId, {
               title: currentTrack.title,
               artist: currentTrack.artist,
               duration: currentTrack.duration,
               bypassCache: true,
-              preferLowBitrate: true,
+              preferLowBitrate: !failedWasAdaptive,
               forceFallback: true,
+              excludeAdaptive: failedWasAdaptive,
+              excludeItags: currentResolvedStream?.itag ? [currentResolvedStream.itag] : undefined,
+              excludeSources: currentResolvedStream?.source === 'saavn' ? ['saavn'] : undefined,
             })
           : null;
 
         if (freshStream?.url && currentTrack && currentTrack.id === targetId) {
+          currentResolvedStream = freshStream;
           const updatedTrack = { ...currentTrack, url: freshStream.url };
           const formatted = formatForTrackPlayer(updatedTrack, freshStream);
           if (typeof (TrackPlayer as any).setMediaItem === 'function') {
@@ -1299,15 +1311,26 @@ export async function setupPlayer(): Promise<boolean> {
           retryCount = 1;
           try {
             showToast('Switching to alternate audio stream...', 'info');
+            const failedWasAdaptive =
+              currentResolvedStream?.isAdaptive === true ||
+              Boolean(
+                currentResolvedStream?.url &&
+                  currentResolvedStream.url.includes('googlevideo.com') &&
+                  !currentResolvedStream.url.includes('itag=18')
+              );
             const fallbackStream = await getResolvedStreamInfo(failedId, {
               title: currentTrack.title,
               artist: currentTrack.artist,
               duration: currentTrack.duration,
               bypassCache: true,
-              preferLowBitrate: true,
+              preferLowBitrate: !failedWasAdaptive,
               forceFallback: true,
+              excludeAdaptive: failedWasAdaptive,
+              excludeItags: currentResolvedStream?.itag ? [currentResolvedStream.itag] : undefined,
+              excludeSources: currentResolvedStream?.source === 'saavn' ? ['saavn'] : undefined,
             });
             if (fallbackStream?.url && currentTrack?.id === failedId) {
+              currentResolvedStream = fallbackStream;
               const formatted = formatForTrackPlayer(currentTrack, fallbackStream);
               if (typeof (TrackPlayer as any).setMediaItem === 'function') {
                 await (TrackPlayer as any).setMediaItem(formatted);
@@ -1681,6 +1704,7 @@ export async function playTrack(
     notifyQueueListeners();
 
     // Resolve playback URL: 1) permanent offline download, 2) AudioCacheService local file, 3) progressive stream URL
+    currentResolvedStream = null;
     const resolvedStream = await resolveStreamInfo(currentTrack, {
       signal: playAbortController.signal,
     });
@@ -1693,6 +1717,8 @@ export async function playTrack(
       isLoadingTrack = false;
       return;
     }
+
+    currentResolvedStream = resolvedStream;
 
     const isLocalPlayback = resolvedStream.url.startsWith('file://');
     if (!isLocalPlayback) {

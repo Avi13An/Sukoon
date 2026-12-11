@@ -21,7 +21,7 @@ const PREFETCH_DELAY_MS = 1500; // Wait ~1.5s after song starts so current song 
 const MAX_NEXT_PREFETCH_COUNT = 2;
 const DOWNLOAD_TIMEOUT_MS = 35000;
 const LRU_INDEX_STORAGE_KEY = '@sukoon_audio_cache_lru_v1';
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const CACHE_VERSION_STORAGE_KEY = '@sukoon_audio_cache_version';
 
 const CACHE_DIR = FileSystem.cacheDirectory
