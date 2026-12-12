@@ -9,6 +9,7 @@ import {
   findStrictJioSaavnMatch,
   getResolvedStreamInfo,
   invalidateStreamCache,
+  resolveFullYouTubeAudioStream,
   resolveTrackForPlayback,
   resolveYouTubeBoundedStream,
   registerTrackMetadata,
@@ -23,7 +24,7 @@ const PREFETCH_DELAY_MS = 1500; // Wait ~1.5s after song starts so current song 
 const MAX_NEXT_PREFETCH_COUNT = 2;
 const DOWNLOAD_TIMEOUT_MS = 35000;
 const LRU_INDEX_STORAGE_KEY = '@sukoon_audio_cache_lru_v1';
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const CACHE_VERSION_STORAGE_KEY = '@sukoon_audio_cache_version';
 
 const CACHE_DIR = FileSystem.cacheDirectory
@@ -459,11 +460,12 @@ async function downloadInChunksToFile(
       let status = 0;
       let chunkFatalStop = false;
 
-      for (let attempt = 0; attempt < 2; attempt++) {
+      const maxChunkAttempts = offset === 0 ? 2 : 3;
+      for (let attempt = 0; attempt < maxChunkAttempts; attempt++) {
         const chunkController = new AbortController();
         const onParentAbort = () => chunkController.abort();
         signal.addEventListener('abort', onParentAbort, { once: true });
-        const chunkTimer = setTimeout(() => chunkController.abort(), offset === 0 ? 4500 : 4000);
+        const chunkTimer = setTimeout(() => chunkController.abort(), offset === 0 ? 5000 : 7500);
 
         try {
           res = await fetch(url, {
@@ -499,7 +501,7 @@ async function downloadInChunksToFile(
           if (signal.aborted || isCancelledFn()) {
             throw chunkErr;
           }
-          if (attempt === 1) {
+          if (attempt === maxChunkAttempts - 1) {
             if (offset > 0 && allowPartialForPlayback && bytesWritten > MIN_VALID_CACHE_BYTES) {
               chunkFatalStop = true;
               break;
@@ -590,13 +592,96 @@ export async function cacheBoundedStreamForPlayback(
       return { url: existingCached, mimeType: 'audio/mp4', isPartialBuffer: false };
     }
 
-    let boundedStream = await resolveYouTubeBoundedStream(track.id, preferLowBitrate, signal);
-    if (!boundedStream?.url || signal?.aborted) return null;
-
     const tmpPath = getTempFilePath(key);
     const finalPath = getFinalFilePath(key);
     const playBufferPath = getPlaybackBufferPath(key);
     if (!tmpPath || !finalPath || !playBufferPath) return null;
+
+    // 1. Prefer full-song deciphered YouTube stream (>= 95% complete full track into .audio cache)
+    const fullStream = await resolveFullYouTubeAudioStream(track.id, preferLowBitrate, signal);
+    if (fullStream?.url && !signal?.aborted) {
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+      try {
+        const resumable = FileSystem.createDownloadResumable(
+          fullStream.url,
+          tmpPath,
+          fullStream.headers ? { headers: fullStream.headers } : {}
+        );
+        const dlRes = await new Promise<FileSystem.FileSystemDownloadResult | undefined>((resolve, reject) => {
+          const t = setTimeout(() => {
+            resumable.cancelAsync().catch(() => {});
+            reject(new Error('Full download timeout'));
+          }, DOWNLOAD_TIMEOUT_MS);
+          const onAbort = () => {
+            clearTimeout(t);
+            resumable.cancelAsync().catch(() => {});
+            reject(new Error('Aborted'));
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          resumable
+            .downloadAsync()
+            .then((r) => {
+              clearTimeout(t);
+              signal?.removeEventListener('abort', onAbort);
+              resolve(r);
+            })
+            .catch((e) => {
+              clearTimeout(t);
+              signal?.removeEventListener('abort', onAbort);
+              reject(e);
+            });
+        });
+        if (dlRes && dlRes.status >= 200 && dlRes.status < 300) {
+          const info = await FileSystem.getInfoAsync(tmpPath);
+          const actualSize = info.exists && typeof (info as any).size === 'number' ? (info as any).size : 0;
+          const headerLenRaw = dlRes.headers?.['content-length'] || dlRes.headers?.['Content-Length'];
+          const expectedLen = Number(headerLenRaw || fullStream.contentLength || 0);
+          if (actualSize > MIN_VALID_CACHE_BYTES && (expectedLen <= 0 || actualSize >= expectedLen * 0.95)) {
+            await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
+            await FileSystem.moveAsync({ from: tmpPath, to: finalPath });
+            touchLruRecord(key, actualSize);
+            await enforceCacheLimits();
+            return { url: finalPath, mimeType: fullStream.mimeType || 'video/mp4', isPartialBuffer: false };
+          }
+        }
+      } catch {}
+
+      await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+      if (!signal?.aborted) {
+        const chunkedFull = await downloadInChunksToFile(
+          fullStream.url,
+          fullStream.headers,
+          tmpPath,
+          fullStream.contentLength,
+          signal || new AbortController().signal,
+          () => Boolean(signal?.aborted),
+          true
+        );
+        if (chunkedFull.success && chunkedFull.bytesWritten > MIN_VALID_CACHE_BYTES && !signal?.aborted) {
+          if (chunkedFull.complete) {
+            await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
+            await FileSystem.moveAsync({ from: tmpPath, to: finalPath });
+            touchLruRecord(key, chunkedFull.bytesWritten);
+            await enforceCacheLimits();
+            return { url: finalPath, mimeType: fullStream.mimeType || 'video/mp4', isPartialBuffer: false };
+          }
+          if (activePlaybackBufferKey && activePlaybackBufferKey !== key) {
+            const prevPlay = getPlaybackBufferPath(activePlaybackBufferKey);
+            if (prevPlay) {
+              await FileSystem.deleteAsync(prevPlay, { idempotent: true }).catch(() => {});
+            }
+          }
+          activePlaybackBufferKey = key;
+          await FileSystem.deleteAsync(playBufferPath, { idempotent: true }).catch(() => {});
+          await FileSystem.moveAsync({ from: tmpPath, to: playBufferPath });
+          return { url: playBufferPath, mimeType: fullStream.mimeType || 'video/mp4', isPartialBuffer: true };
+        }
+      }
+    }
+
+    // 2. Legacy bounded chunk fallback only if full-song cipher resolver returned null
+    let boundedStream = await resolveYouTubeBoundedStream(track.id, preferLowBitrate, signal);
+    if (!boundedStream?.url || signal?.aborted) return null;
 
     const localAbort = signal || new AbortController().signal;
     let outcome = await downloadInChunksToFile(
@@ -705,7 +790,9 @@ async function downloadTrackAtomically(
     });
 
     if (!streamInfo?.url && !signal.aborted && generation === prefetchGeneration) {
-      streamInfo = await resolveYouTubeBoundedStream(track.id, false, signal);
+      streamInfo =
+        (await resolveFullYouTubeAudioStream(track.id, false, signal)) ||
+        (await resolveYouTubeBoundedStream(track.id, false, signal));
     }
 
     if (!streamInfo?.url || signal.aborted || generation !== prefetchGeneration) {
@@ -790,26 +877,37 @@ async function downloadTrackAtomically(
       } else {
         const chunkCandidate = streamInfo.requiresBoundedChunks
           ? streamInfo
-          : await resolveYouTubeBoundedStream(track.id, false, signal);
+          : ((await resolveFullYouTubeAudioStream(track.id, false, signal)) ||
+             (await resolveYouTubeBoundedStream(track.id, false, signal)));
         if (chunkCandidate?.url && !signal.aborted && generation === prefetchGeneration) {
-          const chunkOutcome = await downloadInChunksToFile(
-            chunkCandidate.url,
-            chunkCandidate.headers,
-            tmpPath,
-            chunkCandidate.contentLength,
-            signal,
-            () => Boolean(dlStateRef.current?.cancelled || generation !== prefetchGeneration),
-            false
-          );
-          if (chunkOutcome.success && chunkOutcome.complete) {
-            await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
-            await FileSystem.moveAsync({ from: tmpPath, to: finalPath });
-            touchLruRecord(key, chunkOutcome.bytesWritten);
-            await enforceCacheLimits();
-            return finalPath;
+          if (!chunkCandidate.requiresBoundedChunks) {
+            const retrySingle = await attemptSingleShotDownload(chunkCandidate).catch(() => undefined);
+            const rStatus = retrySingle?.status ?? 0;
+            if (retrySingle && rStatus >= 200 && rStatus < 300) {
+              result = retrySingle;
+              streamInfo = chunkCandidate;
+            }
           }
-          await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
-          return null;
+          if (!result || (result.status ?? 0) < 200 || (result.status ?? 0) >= 300) {
+            const chunkOutcome = await downloadInChunksToFile(
+              chunkCandidate.url,
+              chunkCandidate.headers,
+              tmpPath,
+              chunkCandidate.contentLength,
+              signal,
+              () => Boolean(dlStateRef.current?.cancelled || generation !== prefetchGeneration),
+              false
+            );
+            if (chunkOutcome.success && chunkOutcome.complete) {
+              await FileSystem.deleteAsync(finalPath, { idempotent: true }).catch(() => {});
+              await FileSystem.moveAsync({ from: tmpPath, to: finalPath });
+              touchLruRecord(key, chunkOutcome.bytesWritten);
+              await enforceCacheLimits();
+              return finalPath;
+            }
+            await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
+            return null;
+          }
         }
       }
     }
@@ -844,11 +942,11 @@ async function downloadTrackAtomically(
       return null;
     }
 
-    // Guard against truncated response if Content-Length header was explicitly supplied
+    // Guard against truncated response if Content-Length header or stream metadata was explicitly supplied
     const headerLenRaw =
       result.headers?.['content-length'] || result.headers?.['Content-Length'];
-    const expectedLen = headerLenRaw ? Number(headerLenRaw) : 0;
-    if (expectedLen > MIN_VALID_CACHE_BYTES && actualSize < expectedLen * 0.9) {
+    const expectedLen = Number(headerLenRaw || streamInfo.contentLength || 0);
+    if (expectedLen > MIN_VALID_CACHE_BYTES && actualSize < expectedLen * 0.95) {
       await FileSystem.deleteAsync(tmpPath, { idempotent: true }).catch(() => {});
       return null;
     }

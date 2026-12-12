@@ -1512,7 +1512,9 @@ export function formatForTrackPlayer(
       ? 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'
       : normalizedUrl.includes('c=ANDROID')
         ? 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip'
-        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+        : normalizedUrl.includes('c=MWEB')
+          ? 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36'
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
   const headers = streamObj?.headers || {
     'User-Agent': matchedUA || defaultUa,

@@ -11,7 +11,10 @@ const IOS_PLAYER_UA =
 const ANDROID_PLAYER_UA =
   'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
 const BROWSER_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+const MWEB_PLAYER_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36';
+const PLAYER_CIPHER_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export interface ResolvedAudioStream {
   url: string;
@@ -586,7 +589,6 @@ function extractSaavnCandidateArtists(item: any): string {
   }
   parts.push(
     String(item?.more_info?.singers || ''),
-    String(item?.more_info?.music || ''),
     String(item?.more_info?.primary_artists || ''),
     String(item?.primaryArtists || ''),
     String(item?.featuredArtists || ''),
@@ -656,9 +658,12 @@ export function verifyStrictJioSaavnCandidate(
     const fwdCoverage = matchedReq / reqTokens.length;
     const revCoverage = matchedCand / candTokens.length;
 
-    // Also allow stripping movie tag suffix after '-' on YT title (e.g., "Kesariya - Brahmastra")
-    const beforeDash = normalizeMatchText(adjustedReqTitle.replace(/\s*[-–—].*$/, ''));
-    const exactBeforeDash = beforeDash.length >= 3 && candCoreTitle === beforeDash;
+    // Also allow stripping movie/show tag suffix after '-' or '|' (e.g., "Kesariya - Brahmastra", "Arz Kiya Hai | Coke Studio Bharat")
+    const reqBeforeTag = normalizeMatchText(adjustedReqTitle.replace(/\s*[-–—|].*$/, ''));
+    const candBeforeTag = normalizeMatchText(cTitleRaw.replace(/\s*[-–—|].*$/, ''));
+    const exactBeforeDash =
+      reqBeforeTag.length >= 3 &&
+      (candCoreTitle === reqBeforeTag || candBeforeTag === reqCoreTitle || candBeforeTag === reqBeforeTag);
 
     if (!exactBeforeDash && (fwdCoverage < 0.8 || revCoverage < 0.75)) {
       return false;
@@ -717,86 +722,97 @@ export async function findStrictJioSaavnMatch(
     if (!cleanTitle || cleanTitle.length < 2) return null;
 
     const primaryArtistQuery = artistUnits[0].slice(0, 3).join(' ');
-    const query = `${cleanTitle} ${primaryArtistQuery}`.trim();
-
-    let results: any[] = [];
-    let isMirrorPayload = false;
-
-    const officialPromise = (async () => {
-      const sr = await fetchWithTimeout(
-        `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=6&p=1&q=${encodeURIComponent(query)}`,
-        { headers: { 'User-Agent': BROWSER_UA } },
-        2600,
-        signal
-      );
-      if (!sr.ok) throw new Error('Saavn official non-ok');
-      const sj = await sr.json();
-      const arr = Array.isArray(sj?.results) ? sj.results : [];
-      if (arr.length === 0) throw new Error('Saavn official empty');
-      return { arr, isMirror: false };
-    })();
-
-    const mirrorPromise = (async () => {
-      const mr = await fetchWithTimeout(
-        `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}&limit=6`,
-        {},
-        2800,
-        signal
-      );
-      if (!mr.ok) throw new Error('Saavn mirror non-ok');
-      const mj = await mr.json();
-      const arr = Array.isArray(mj?.data?.results) ? mj.data.results : [];
-      if (arr.length === 0) throw new Error('Saavn mirror empty');
-      return { arr, isMirror: true };
-    })();
-
-    try {
-      const winner = await Promise.any([officialPromise, mirrorPromise]);
-      results = winner.arr;
-      isMirrorPayload = winner.isMirror;
-    } catch {
-      results = [];
+    const queries = [`${cleanTitle} ${primaryArtistQuery}`.trim()];
+    if (cleanTitle !== queries[0]) {
+      queries.push(cleanTitle);
     }
 
-    if (results.length === 0) return null;
+    const fetchSaavnResultsForQuery = async (
+      q: string,
+      timeoutMs: number
+    ): Promise<{ results: any[]; isMirror: boolean }> => {
+      const officialPromise = (async () => {
+        const sr = await fetchWithTimeout(
+          `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=8&p=1&q=${encodeURIComponent(q)}`,
+          { headers: { 'User-Agent': BROWSER_UA } },
+          timeoutMs,
+          signal
+        );
+        if (!sr.ok) throw new Error('Saavn official non-ok');
+        const sj = await sr.json();
+        const arr = Array.isArray(sj?.results) ? sj.results : [];
+        if (arr.length === 0) throw new Error('Saavn official empty');
+        return { arr, isMirror: false };
+      })();
 
-    for (const item of results) {
-      if (!verifyStrictJioSaavnCandidate(item, title, artist, effectiveDuration, isVirtualChartId)) {
-        continue;
+      const mirrorPromise = (async () => {
+        const mr = await fetchWithTimeout(
+          `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=8`,
+          {},
+          timeoutMs + 200,
+          signal
+        );
+        if (!mr.ok) throw new Error('Saavn mirror non-ok');
+        const mj = await mr.json();
+        const arr = Array.isArray(mj?.data?.results) ? mj.data.results : [];
+        if (arr.length === 0) throw new Error('Saavn mirror empty');
+        return { arr, isMirror: true };
+      })();
+
+      try {
+        const winner = await Promise.any([officialPromise, mirrorPromise]);
+        return { results: winner.arr, isMirror: winner.isMirror };
+      } catch {
+        return { results: [], isMirror: false };
       }
+    };
 
-      let resolvedUrl = '';
-      let bitrateKbps = preferLowBitrate ? 96 : 160;
+    for (let qi = 0; qi < queries.length; qi++) {
+      if (signal?.aborted) return null;
+      const { results, isMirror: isMirrorPayload } = await fetchSaavnResultsForQuery(
+        queries[qi],
+        qi === 0 ? 2600 : 2000
+      );
+      if (results.length === 0) continue;
 
-      if (isMirrorPayload && Array.isArray(item?.downloadUrl)) {
-        const dl: any[] = item.downloadUrl;
-        const pick = preferLowBitrate
-          ? (dl.find((x) => x?.quality === '96kbps') ||
-             dl.find((x) => x?.quality === '48kbps') ||
-             dl.find((x) => x?.quality === '160kbps'))
-          : (dl.find((x) => x?.quality === '160kbps') ||
-             dl.find((x) => x?.quality === '96kbps') ||
-             dl.find((x) => x?.quality === '320kbps'));
-        resolvedUrl = pick?.link || pick?.url || '';
-        if (pick?.quality) {
-          bitrateKbps = parseInt(String(pick.quality), 10) || bitrateKbps;
+      for (const item of results) {
+        if (!verifyStrictJioSaavnCandidate(item, title, artist, effectiveDuration, isVirtualChartId)) {
+          continue;
         }
-      } else {
-        const enc = item?.more_info?.encrypted_media_url;
-        if (!enc) continue;
-        const base96 = decryptSaavnMediaUrl(enc);
-        if (!base96.startsWith('http')) continue;
-        resolvedUrl = preferLowBitrate ? base96 : base96.replace('_96.mp4', '_160.mp4');
-      }
 
-      if (resolvedUrl.startsWith('http')) {
-        return {
-          url: resolvedUrl,
-          headers: { 'User-Agent': BROWSER_UA, Accept: '*/*' },
-          bitrateKbps,
-          mimeType: 'audio/mp4',
-          source: 'saavn',
-        };
+        let resolvedUrl = '';
+        let bitrateKbps = preferLowBitrate ? 96 : 160;
+
+        if (isMirrorPayload && Array.isArray(item?.downloadUrl)) {
+          const dl: any[] = item.downloadUrl;
+          const pick = preferLowBitrate
+            ? (dl.find((x) => x?.quality === '96kbps') ||
+               dl.find((x) => x?.quality === '48kbps') ||
+               dl.find((x) => x?.quality === '160kbps'))
+            : (dl.find((x) => x?.quality === '160kbps') ||
+               dl.find((x) => x?.quality === '96kbps') ||
+               dl.find((x) => x?.quality === '320kbps'));
+          resolvedUrl = pick?.link || pick?.url || '';
+          if (pick?.quality) {
+            bitrateKbps = parseInt(String(pick.quality), 10) || bitrateKbps;
+          }
+        } else {
+          const enc = item?.more_info?.encrypted_media_url;
+          if (!enc) continue;
+          const base96 = decryptSaavnMediaUrl(enc);
+          if (!base96.startsWith('http')) continue;
+          resolvedUrl = preferLowBitrate ? base96 : base96.replace('_96.mp4', '_160.mp4');
+        }
+
+        if (resolvedUrl.startsWith('http')) {
+          return {
+            url: resolvedUrl,
+            headers: { 'User-Agent': BROWSER_UA, Accept: '*/*' },
+            bitrateKbps,
+            mimeType: 'audio/mp4',
+            source: 'saavn',
+          };
+        }
       }
     }
   } catch (err) {
@@ -933,17 +949,24 @@ async function probeHlsManifest(
   }
 }
 
-export async function probeStreamPlayable(
+interface DetailedProbeResult {
+  state: 'ok' | 'blocked' | 'unknown';
+  finalUrl?: string;
+  totalBytes?: number;
+}
+
+async function probeStreamDetailed(
   url: string,
   headers?: Record<string, string>,
   timeoutMs: number = 2800,
   externalSignal?: AbortSignal
-): Promise<'ok' | 'blocked' | 'unknown'> {
-  if (!url || !url.startsWith('http')) return 'blocked';
-  if (externalSignal?.aborted) return 'unknown';
+): Promise<DetailedProbeResult> {
+  if (!url || !url.startsWith('http')) return { state: 'blocked' };
+  if (externalSignal?.aborted) return { state: 'unknown' };
 
   if (url.toLowerCase().includes('.m3u8') || url.includes('/api/manifest/')) {
-    return probeHlsManifest(url, headers, timeoutMs, externalSignal);
+    const hlsState = await probeHlsManifest(url, headers, timeoutMs, externalSignal);
+    return { state: hlsState };
   }
 
   const headController = new AbortController();
@@ -963,6 +986,7 @@ export async function probeStreamPlayable(
     state: 'ok' | 'blocked' | 'unknown';
     totalBytes: number;
     isHls: boolean;
+    finalUrl?: string;
   }> => {
     try {
       const res = await fetch(url, {
@@ -975,6 +999,7 @@ export async function probeStreamPlayable(
       });
       const status = res.status;
       const contentType = (res.headers?.get('content-type') || '').toLowerCase();
+      const finalUrl = typeof res.url === 'string' && res.url.startsWith('http') ? res.url : undefined;
 
       if (status === 401 || status === 403 || status === 404 || status === 410) {
         try { res.body?.cancel?.().catch(() => {}); } catch {}
@@ -1003,7 +1028,7 @@ export async function probeStreamPlayable(
       }
 
       const isHls = contentType.includes('mpegurl') || url.includes('.m3u8');
-      const totalBytes = parseTotalBytesFromHeaders(res, url);
+      const totalBytes = parseTotalBytesFromHeaders(res, finalUrl || url);
 
       // Stream up to ~16 KB as ExoPlayer does from byte 0 before aborting cleanly
       const reader = (res.body as any)?.getReader?.();
@@ -1018,7 +1043,7 @@ export async function probeStreamPlayable(
       }
       try { headController.abort(); } catch {}
 
-      return { state: 'ok', totalBytes, isHls };
+      return { state: 'ok', totalBytes, isHls, finalUrl };
     } catch {
       return { state: 'unknown', totalBytes: 0, isHls: false };
     } finally {
@@ -1026,31 +1051,33 @@ export async function probeStreamPlayable(
     }
   };
 
-  const probeMidOffset = async (): Promise<'ok' | 'blocked' | 'unknown'> => {
+  const probeMidOffset = async (): Promise<{ state: 'ok' | 'blocked' | 'unknown'; finalUrl?: string; totalBytes?: number }> => {
     try {
       const res = await fetch(url, {
         method: 'GET',
         headers: {
           ...(headers || {}),
-          Range: 'bytes=2097152-2098175',
+          Range: 'bytes=2621440-2622463',
         },
         signal: midController.signal,
       });
       const status = res.status;
+      const finalUrl = typeof res.url === 'string' && res.url.startsWith('http') ? res.url : undefined;
+      const totalBytes = parseTotalBytesFromHeaders(res, finalUrl || url);
       try { res.body?.cancel?.().catch(() => {}); } catch {}
       try { midController.abort(); } catch {}
 
       if (status === 401 || status === 403 || status === 404 || status === 410) {
         try { headController.abort(); } catch {}
-        return 'blocked';
+        return { state: 'blocked' };
       }
-      // 416 means total stream is legitimately smaller than 2 MB (e.g. short track / low bitrate)
+      // 416 means total stream is legitimately smaller than 2.5 MB (e.g. short track / low bitrate)
       if (status === 200 || status === 206 || status === 416) {
-        return 'ok';
+        return { state: 'ok', finalUrl, totalBytes };
       }
-      return 'unknown';
+      return { state: 'unknown' };
     } catch {
-      return 'unknown';
+      return { state: 'unknown' };
     } finally {
       clearTimeout(midTimer);
     }
@@ -1062,23 +1089,32 @@ export async function probeStreamPlayable(
 
     if (headResult.state === 'blocked') {
       try { midController.abort(); } catch {}
-      return 'blocked';
+      return { state: 'blocked' };
     }
 
-    if (headResult.state === 'ok' && (headResult.isHls || (headResult.totalBytes > 0 && headResult.totalBytes <= 2_097_152))) {
+    if (headResult.state === 'ok' && (headResult.isHls || (headResult.totalBytes > 0 && headResult.totalBytes <= 2_621_440))) {
       try { midController.abort(); } catch {}
-      return 'ok';
+      return {
+        state: 'ok',
+        finalUrl: headResult.finalUrl || url,
+        totalBytes: headResult.totalBytes > 0 ? headResult.totalBytes : undefined,
+      };
     }
 
-    const midState = await midPromise;
-    if (midState === 'blocked') {
-      return 'blocked';
+    const midResult = await midPromise;
+    if (midResult.state === 'blocked') {
+      return { state: 'blocked' };
     }
     if (headResult.state !== 'ok') {
-      return headResult.state;
+      return { state: headResult.state };
     }
 
-    return midState;
+    const bestBytes = headResult.totalBytes || midResult.totalBytes || 0;
+    return {
+      state: midResult.state,
+      finalUrl: headResult.finalUrl || midResult.finalUrl || url,
+      totalBytes: bestBytes > 0 ? bestBytes : undefined,
+    };
   } finally {
     clearTimeout(headTimer);
     clearTimeout(midTimer);
@@ -1086,6 +1122,16 @@ export async function probeStreamPlayable(
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+export async function probeStreamPlayable(
+  url: string,
+  headers?: Record<string, string>,
+  timeoutMs: number = 2800,
+  externalSignal?: AbortSignal
+): Promise<'ok' | 'blocked' | 'unknown'> {
+  const res = await probeStreamDetailed(url, headers, timeoutMs, externalSignal);
+  return res.state;
 }
 
 interface InnerTubeClientProfile {
@@ -1524,6 +1570,678 @@ export async function resolveYouTubeBoundedStream(
   return null;
 }
 
+interface CachedPlayerCipherContext {
+  playerHash: string;
+  sts: number;
+  visitorData: string;
+  decipherSig: (inputSig: string) => string;
+  decipherN: (inputN: string) => string;
+  expiresAt: number;
+}
+
+let cachedPlayerCipher: CachedPlayerCipherContext | null = null;
+let inFlightPlayerCipher: Promise<CachedPlayerCipherContext | null> | null = null;
+
+function generateRandomCpn(length: number = 16): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+
+function parseFormEncodedParams(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw) return out;
+  for (const part of raw.split('&')) {
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    const kRaw = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const vRaw = eqIdx >= 0 ? part.slice(eqIdx + 1) : '';
+    try {
+      const k = decodeURIComponent(kRaw.replace(/\+/g, ' '));
+      const v = decodeURIComponent(vRaw.replace(/\+/g, ' '));
+      out[k] = v;
+    } catch {
+      out[kRaw] = vRaw;
+    }
+  }
+  return out;
+}
+
+function getUrlQueryParam(rawUrl: string, key: string): string | null {
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx === -1) return null;
+  const hashIdx = rawUrl.indexOf('#', qIdx);
+  const query = hashIdx >= 0 ? rawUrl.slice(qIdx + 1, hashIdx) : rawUrl.slice(qIdx + 1);
+  for (const part of query.split('&')) {
+    const eqIdx = part.indexOf('=');
+    const k = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    if (k === key) {
+      const vRaw = eqIdx >= 0 ? part.slice(eqIdx + 1) : '';
+      try {
+        return decodeURIComponent(vRaw.replace(/\+/g, ' '));
+      } catch {
+        return vRaw;
+      }
+    }
+  }
+  return null;
+}
+
+function setUrlQueryParam(rawUrl: string, key: string, value: string): string {
+  const hashIdx = rawUrl.indexOf('#');
+  const baseAndQuery = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const fragment = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+  const qIdx = baseAndQuery.indexOf('?');
+  const base = qIdx >= 0 ? baseAndQuery.slice(0, qIdx) : baseAndQuery;
+  const query = qIdx >= 0 ? baseAndQuery.slice(qIdx + 1) : '';
+  const encodedPair = `${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+
+  if (!query) {
+    return `${base}?${encodedPair}${fragment}`;
+  }
+
+  let replaced = false;
+  const parts = query.split('&').filter(Boolean).map((part) => {
+    const eqIdx = part.indexOf('=');
+    const k = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    if (k === key) {
+      replaced = true;
+      return encodedPair;
+    }
+    return part;
+  });
+
+  if (!replaced) {
+    parts.push(encodedPair);
+  }
+  return `${base}?${parts.join('&')}${fragment}`;
+}
+
+function indexBaseJsTopLevelDefs(js: string): Map<string, string> {
+  const defs = new Map<string, string>();
+  const iifeIdx = js.indexOf('(function(');
+  const bodyStart = js.indexOf('{', iifeIdx >= 0 ? iifeIdx : 0) + 1;
+  if (bodyStart <= 0) return defs;
+
+  let i = bodyStart;
+  const n = js.length;
+  let brace = 0;
+  let paren = 0;
+  let brack = 0;
+  let inStr: string | null = null;
+  let esc = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let stmtStart = i;
+
+  const processPart = (part: string) => {
+    const trimmed = part.trim();
+    const m = trimmed.match(/^([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*([\s\S]+)$/);
+    if (m) defs.set(m[1], m[2]);
+  };
+
+  const recordDecl = (stmt: string) => {
+    let s = stmt.trim();
+    if (!s) return;
+    if (s.startsWith('var ')) s = s.slice(4).trim();
+    else if (s.startsWith('let ')) s = s.slice(4).trim();
+    else if (s.startsWith('const ')) s = s.slice(6).trim();
+
+    let dB = 0;
+    let dP = 0;
+    let dK = 0;
+    let q: string | null = null;
+    let e = false;
+    let partStart = 0;
+
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (e) { e = false; continue; }
+      if (q) { if (ch === '\\') e = true; else if (ch === q) q = null; continue; }
+      if (ch === '/' && s[k + 1] === '*') {
+        const endC = s.indexOf('*/', k + 2);
+        if (endC === -1) break;
+        k = endC + 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { q = ch; continue; }
+      if (ch === '{') dB++;
+      else if (ch === '}') dB--;
+      else if (ch === '(') dP++;
+      else if (ch === ')') dP--;
+      else if (ch === '[') dK++;
+      else if (ch === ']') dK--;
+      else if (ch === ',' && dB === 0 && dP === 0 && dK === 0) {
+        processPart(s.slice(partStart, k));
+        partStart = k + 1;
+      }
+    }
+    processPart(s.slice(partStart));
+  };
+
+  while (i < n) {
+    const ch = js[i];
+    if (inLineComment) { if (ch === '\n') inLineComment = false; i++; continue; }
+    if (inBlockComment) { if (ch === '*' && js[i + 1] === '/') { inBlockComment = false; i += 2; continue; } i++; continue; }
+    if (esc) { esc = false; i++; continue; }
+    if (inStr) { if (ch === '\\') esc = true; else if (ch === inStr) inStr = null; i++; continue; }
+    if (ch === '/' && js[i + 1] === '*') { inBlockComment = true; i += 2; continue; }
+    if (ch === '/' && js[i + 1] === '/') { inLineComment = true; i += 2; continue; }
+
+    if (ch === '/' && brace >= 0) {
+      let prev = '';
+      for (let p = i - 1; p >= stmtStart; p--) {
+        if (!/\s/.test(js[p])) { prev = js[p]; break; }
+      }
+      if ('=(,:?!&|;{[+-*%~<>'.includes(prev) || js.slice(Math.max(0, i - 6), i) === 'return') {
+        i++;
+        let inClass = false;
+        while (i < n) {
+          const rc = js[i];
+          if (rc === '\\') { i += 2; continue; }
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) { i++; break; }
+          i++;
+        }
+        continue;
+      }
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; i++; continue; }
+    if (ch === '{') brace++;
+    else if (ch === '}') {
+      brace--;
+      if (brace < 0) break;
+    } else if (ch === '(') paren++;
+    else if (ch === ')') paren--;
+    else if (ch === '[') brack++;
+    else if (ch === ']') brack--;
+
+    if ((ch === ';' || ch === '\n') && brace === 0 && paren === 0 && brack === 0) {
+      recordDecl(js.slice(stmtStart, i));
+      stmtStart = i + 1;
+    }
+    i++;
+  }
+  return defs;
+}
+
+function buildBaseJsCipherSolver(js: string): {
+  sts: number;
+  decipherSig: (inputSig: string) => string;
+  decipherN: (inputN: string) => string;
+} | null {
+  try {
+    const sts = Number(js.match(/signatureTimestamp\s*:\s*(\d+)/)?.[1] || 0);
+    if (!sts) return null;
+
+    const defs = indexBaseJsTopLevelDefs(js);
+    if (defs.size === 0) return null;
+
+    let arrName: string | null = null;
+    for (const [k, v] of defs.entries()) {
+      if (v.includes('signatureCipher') && v.includes('.split(";")')) {
+        arrName = k;
+        break;
+      }
+    }
+    if (!arrName) return null;
+
+    const spMatch = js.match(
+      /c&&\(c=([a-zA-Z0-9_$]+\(\d+,\d+,[a-zA-Z0-9_$]+\(\d+,\d+,c\)\)),a\[[^\]]+(?:\[[^\]]+\])?\]\(b,([a-zA-Z0-9_$]+\(\d+,\d+,c\))\)/
+    );
+    const hsMatch = !spMatch
+      ? js.match(
+          /if\(([a-zA-Z0-9_$]+)\.s\)\{var [^;]+?([a-zA-Z0-9_$]+\(\d+,\d+,[a-zA-Z0-9_$]+\(\d+,\d+,\1\.s\)\));[a-zA-Z0-9_$]+\[[^\]]+(?:\[[^\]]+\])?\]\([^,]+,([a-zA-Z0-9_$]+\(\d+,\d+,[a-zA-Z0-9_$]+\))\)/
+        )
+      : null;
+
+    let sigStep1 = '';
+    let sigStep2 = '';
+    if (spMatch) {
+      sigStep1 = spMatch[1].replace(/,c\)\)$/, ',inputSig))');
+      sigStep2 = spMatch[2].replace(/,c\)$/, ',p)');
+    } else if (hsMatch) {
+      const sv = hsMatch[1];
+      sigStep1 = hsMatch[2].replace(new RegExp(`,${sv}\\.s\\)\\)$`), ',inputSig))');
+      sigStep2 = hsMatch[3].replace(/,[a-zA-Z0-9_$]+\)$/, ',p)');
+    }
+    if (!sigStep1 || !sigStep2) return null;
+
+    let nMainFn: string | null = null;
+    let nVmFn: string | null = null;
+    for (const [k, v] of defs.entries()) {
+      if (v.includes("/(),'([,(,])/") || v.includes("('([,(,])")) nMainFn = k;
+      if (v.includes(`new Date(${arrName}[`)) nVmFn = k;
+    }
+
+    let nEntryExpr = '';
+    if (nMainFn && nVmFn) {
+      const tableLiteral = defs.get(arrName) || '[]';
+      const table: string[] = new Function(`return (${tableLiteral});`)();
+      const nTokenIdx = Array.isArray(table) ? table.indexOf('n') : -1;
+      const nVmBody = defs.get(nVmFn) || '';
+      const xorMatch = nVmBody.match(
+        new RegExp(
+          `var [a-zA-Z0-9_$]+=${nMainFn}\\((e(?:\\^(\\d+))?),(e(?:\\^(\\d+))?),c\\);[a-zA-Z0-9_$]+\\[${arrName}\\[e(?:\\^\\d+)?\\]\\]\\(${arrName}\\[(e(?:\\^(\\d+))?)\\]`
+        )
+      );
+      if (xorMatch && nTokenIdx >= 0) {
+        const k1 = xorMatch[2] ? Number(xorMatch[2]) : 0;
+        const k2 = xorMatch[4] ? Number(xorMatch[4]) : 0;
+        const kN = xorMatch[6] ? Number(xorMatch[6]) : 0;
+        const eVal = kN ^ nTokenIdx;
+        nEntryExpr = `${nMainFn}(${eVal ^ k1},${eVal ^ k2},inputN)`;
+      }
+    }
+
+    if (!nEntryExpr) {
+      const classicMatch = js.match(/\.get\("n"\)\)&&\(b=([a-zA-Z0-9_$]+)(?:\[(\d+)\])?\([a-zA-Z0-9_$]+\)/);
+      if (classicMatch) {
+        nEntryExpr = classicMatch[2] ? `${classicMatch[1]}[${classicMatch[2]}](inputN)` : `${classicMatch[1]}(inputN)`;
+        nMainFn = classicMatch[1];
+      }
+    }
+    if (!nEntryExpr) return null;
+
+    const isPureSolverExpr = (expr: string): boolean => {
+      const t = (expr || '').trim();
+      return (
+        /^function\s*\(/.test(t) ||
+        /^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(t) ||
+        /^["'][^]*["']\.split\(";"\)$/.test(t) ||
+        /^["'][^"']*["']$/.test(t) ||
+        /^\{[a-zA-Z0-9_$]+\s*:\s*function\s*\(/.test(t) ||
+        (/^\[/.test(t) && !t.includes('new g.') && !t.includes('document') && !t.includes('g.')) ||
+        /^(?:true|false|null|void 0)$/.test(t)
+      );
+    };
+
+    const extractRefs = (code: string): string[] => {
+      const cleaned = code
+        .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""')
+        .replace(/\.[a-zA-Z_$][a-zA-Z0-9_$]*/g, '');
+      const out: string[] = [];
+      for (const m of cleaned.matchAll(/(?:^|[^a-zA-Z0-9_$])([a-zA-Z_$][a-zA-Z0-9_$]*)(?![a-zA-Z0-9_$])/g)) {
+        out.push(m[1]);
+      }
+      return out;
+    };
+
+    const needed = new Set<string>([arrName, nMainFn, nVmFn].filter(Boolean) as string[]);
+    const queue = [...needed];
+    for (const r of extractRefs(`${sigStep1};${sigStep2};${nEntryExpr}`)) {
+      if (defs.has(r) && !needed.has(r)) {
+        needed.add(r);
+        queue.push(r);
+      }
+    }
+
+    const visited = new Set<string>();
+    const skipped = new Set<string>();
+    while (queue.length > 0) {
+      const sym = queue.shift()!;
+      if (visited.has(sym)) continue;
+      visited.add(sym);
+      const expr = defs.get(sym);
+      if (!expr) continue;
+      for (const ref of extractRefs(expr)) {
+        if (ref === 'g' || ref === 'window' || ref === 'document' || ref === 'self' || visited.has(ref)) continue;
+        if (defs.has(ref)) {
+          if (isPureSolverExpr(defs.get(ref)!)) {
+            needed.add(ref);
+            queue.push(ref);
+          } else {
+            skipped.add(ref);
+          }
+        }
+      }
+    }
+
+    const safeDecl = [
+      ...[...skipped].map((s) => `var ${s}=undefined;`),
+      ...[...needed]
+        .filter((s) => s !== 'window' && s !== 'document' && s !== 'self')
+        .map((s) => `var ${s}=${defs.get(s)};`),
+    ].join('\n');
+
+    const factoryBody = `
+      var g = {};
+      var window = typeof globalThis !== 'undefined' ? globalThis : {};
+      var self = window;
+      var document = {};
+      ${safeDecl}
+      return {
+        decipherSig: function(inputSig) {
+          var p = ${sigStep1};
+          return ${sigStep2};
+        },
+        decipherN: function(inputN) {
+          return ${nEntryExpr};
+        }
+      };
+    `;
+
+    const solver = new Function(factoryBody)() as {
+      decipherSig: (s: string) => string;
+      decipherN: (n: string) => string;
+    };
+
+    // Quick sanity check so broken solvers never get cached
+    const nCheck = solver.decipherN('AbCdEfGhIjKlMnOp');
+    if (!nCheck || typeof nCheck !== 'string' || nCheck.startsWith('enhanced_except_')) {
+      return null;
+    }
+
+    return { sts, decipherSig: solver.decipherSig, decipherN: solver.decipherN };
+  } catch (err) {
+    console.warn('[musicApi] buildBaseJsCipherSolver failed:', err);
+    return null;
+  }
+}
+
+async function getCachedPlayerCipherContext(
+  videoId: string,
+  signal?: AbortSignal
+): Promise<CachedPlayerCipherContext | null> {
+  if (cachedPlayerCipher && cachedPlayerCipher.expiresAt > Date.now()) {
+    return cachedPlayerCipher;
+  }
+  if (inFlightPlayerCipher) {
+    return inFlightPlayerCipher;
+  }
+
+  const work = (async (): Promise<CachedPlayerCipherContext | null> => {
+    try {
+      let html = '';
+      for (const pageUrl of [
+        `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
+        `https://www.youtube.com/embed/${encodeURIComponent(videoId)}`,
+      ]) {
+        if (signal?.aborted) return null;
+        try {
+          const res = await fetchWithTimeout(
+            pageUrl,
+            {
+              headers: {
+                'User-Agent': BROWSER_UA,
+                'Accept-Language': 'en-US,en;q=0.9',
+                Referer: 'https://www.youtube.com/',
+              },
+            },
+            5000,
+            signal
+          );
+          if (res.ok) {
+            const text = await res.text();
+            if (text.includes('/s/player/')) {
+              html = text;
+              break;
+            }
+          }
+        } catch {}
+      }
+
+      if (!html || signal?.aborted) return null;
+      const hashMatch = html.match(/\/s\/player\/([a-zA-Z0-9_-]+)\//);
+      const playerHash = hashMatch?.[1];
+      if (!playerHash) return null;
+
+      const visitorData =
+        (html.match(/"VISITOR_DATA":"([^"]+)"/) || html.match(/"visitorData":"([^"]+)"/))?.[1] || '';
+
+      if (
+        cachedPlayerCipher &&
+        cachedPlayerCipher.playerHash === playerHash &&
+        cachedPlayerCipher.expiresAt > Date.now()
+      ) {
+        return cachedPlayerCipher;
+      }
+
+      const iasUrl = `https://www.youtube.com/s/player/${playerHash}/player_ias.vflset/en_US/base.js`;
+      const jsRes = await fetchWithTimeout(iasUrl, { headers: { 'User-Agent': BROWSER_UA } }, 10000, signal);
+      if (!jsRes.ok || signal?.aborted) return null;
+      const jsText = await jsRes.text();
+      if (!jsText || jsText.length < 100000) return null;
+
+      const built = buildBaseJsCipherSolver(jsText);
+      if (!built) return null;
+
+      cachedPlayerCipher = {
+        playerHash,
+        sts: built.sts,
+        visitorData,
+        decipherSig: built.decipherSig,
+        decipherN: built.decipherN,
+        expiresAt: Date.now() + PLAYER_CIPHER_TTL_MS,
+      };
+      return cachedPlayerCipher;
+    } catch (err) {
+      console.warn('[musicApi] getCachedPlayerCipherContext failed:', err);
+      return null;
+    } finally {
+      inFlightPlayerCipher = null;
+    }
+  })();
+
+  inFlightPlayerCipher = work;
+  return work;
+}
+
+function resolveCipherFormatUrl(
+  fmt: any,
+  cipherCtx: CachedPlayerCipherContext,
+  cpn: string
+): string | null {
+  try {
+    let resolvedUrl = typeof fmt?.url === 'string' ? fmt.url : '';
+    const rawCipher = fmt?.signatureCipher || fmt?.cipher;
+    if (!resolvedUrl && typeof rawCipher === 'string' && rawCipher.length > 0) {
+      const parsed = parseFormEncodedParams(rawCipher);
+      const baseUrl = parsed.url;
+      if (!baseUrl || !baseUrl.startsWith('http')) return null;
+      resolvedUrl = baseUrl;
+      if (parsed.s) {
+        const spKey = parsed.sp || 'sig';
+        const deciphered = decodeURIComponent(cipherCtx.decipherSig(encodeURIComponent(parsed.s)));
+        resolvedUrl = setUrlQueryParam(resolvedUrl, spKey, deciphered);
+      }
+    }
+    if (!resolvedUrl || !resolvedUrl.startsWith('http')) return null;
+
+    resolvedUrl = setUrlQueryParam(resolvedUrl, 'cpn', cpn);
+    const nVal = getUrlQueryParam(resolvedUrl, 'n');
+    if (nVal) {
+      const transformedN = cipherCtx.decipherN(nVal);
+      if (transformedN && !transformedN.startsWith('enhanced_except_')) {
+        resolvedUrl = setUrlQueryParam(resolvedUrl, 'n', transformedN);
+      }
+    }
+    return resolvedUrl;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a full-length YouTube audio/MP4 stream verified past the 2.5 MB threshold (no 1 MB cutoff)
+ * using base.js sig + n decryption, signatureTimestamp, visitorData, and cpn across WEB_REMIX and MWEB.
+ */
+export async function resolveFullYouTubeAudioStream(
+  videoId: string,
+  preferLowBitrate: boolean = false,
+  signal?: AbortSignal,
+  excludeAdaptive: boolean = false,
+  excludeItags: number[] = []
+): Promise<ResolvedAudioStream | null> {
+  const cleanId = normalizeCleanId(videoId);
+  if (!cleanId || signal?.aborted) return null;
+
+  const cipherCtx = await getCachedPlayerCipherContext(cleanId, signal);
+  if (!cipherCtx || signal?.aborted) return null;
+
+  const excludedItagSet = new Set(excludeItags);
+  const timedOutHosts = new Set<string>();
+
+  const webProfiles = [
+    {
+      name: 'WEB_REMIX',
+      ua: BROWSER_UA,
+      origin: 'https://music.youtube.com',
+      referer: 'https://music.youtube.com/',
+      clientContext: {
+        hl: 'en',
+        gl: 'IN',
+        clientName: 'WEB_REMIX',
+        clientVersion: '1.20261209.03.00',
+        ...(cipherCtx.visitorData ? { visitorData: cipherCtx.visitorData } : {}),
+      },
+    },
+    {
+      name: 'MWEB',
+      ua: MWEB_PLAYER_UA,
+      origin: 'https://m.youtube.com',
+      referer: 'https://m.youtube.com/',
+      clientContext: {
+        hl: 'en',
+        gl: 'IN',
+        clientName: 'MWEB',
+        clientVersion: '2.20261209.00.00',
+        ...(cipherCtx.visitorData ? { visitorData: cipherCtx.visitorData } : {}),
+      },
+    },
+  ];
+
+  const retryProfiles: typeof webProfiles = [];
+  let sawUnknown18 = false;
+
+  const tryProfile = async (wp: (typeof webProfiles)[number]): Promise<ResolvedAudioStream | null> => {
+    try {
+      const cpn = generateRandomCpn(16);
+      const res = await fetchWithTimeout(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false&alt=json',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': wp.ua,
+            Origin: wp.origin,
+            Referer: wp.referer,
+          },
+          body: JSON.stringify({
+            videoId: cleanId,
+            cpn,
+            context: { client: wp.clientContext },
+            playbackContext: {
+              contentPlaybackContext: {
+                signatureTimestamp: cipherCtx.sts,
+                html5Preference: 'HTML5_PREF_WANTS',
+              },
+            },
+          }),
+        },
+        3500,
+        signal
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+
+      const parsedDur = Number(data?.videoDetails?.lengthSeconds || 0);
+      if (parsedDur > 0) {
+        knownVideoDurationCache.set(cleanId, parsedDur);
+      }
+
+      const playability = data?.playabilityStatus?.status;
+      if (playability && playability !== 'OK' && !data?.streamingData) {
+        return null;
+      }
+
+      const formats = Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : [];
+      const adaptive = Array.isArray(data?.streamingData?.adaptiveFormats)
+        ? data.streamingData.adaptiveFormats
+        : [];
+
+      // Candidate priority: test lightweight audio (140/251) first unless excluded; always fall back to progressive 18
+      // which bypasses YouTube's adaptive PO-token cutoff past 1 MB and streams 100% of the song cleanly.
+      const desiredFormats: any[] = [];
+      if (!excludeAdaptive) {
+        const audioItags = preferLowBitrate ? [139, 140, 249, 250, 251] : [140, 251, 139, 250, 249];
+        for (const it of audioItags.slice(0, 2)) {
+          if (excludedItagSet.has(it)) continue;
+          const match = adaptive.find((f: any) => f?.itag === it && (f?.url || f?.signatureCipher || f?.cipher));
+          if (match) desiredFormats.push(match);
+        }
+      }
+
+      if (!excludedItagSet.has(18)) {
+        const f18 = formats.find((f: any) => f?.itag === 18 && (f?.url || f?.signatureCipher || f?.cipher));
+        if (f18) desiredFormats.push(f18);
+      }
+
+      const matchedHeaders: Record<string, string> = {
+        'User-Agent': wp.ua,
+        Origin: wp.origin,
+        Referer: wp.referer,
+        Accept: '*/*',
+      };
+
+      for (const fmt of desiredFormats) {
+        if (signal?.aborted) break;
+        const solvedUrl = resolveCipherFormatUrl(fmt, cipherCtx, cpn);
+        if (!solvedUrl) continue;
+
+        const host = safeHostname(solvedUrl);
+        if (fmt.itag !== 18 && host && timedOutHosts.has(host)) continue;
+
+        const probe = await probeStreamDetailed(solvedUrl, matchedHeaders, 3200, signal);
+        if (probe.state === 'ok') {
+          const finalStreamUrl = probe.finalUrl || solvedUrl;
+          const parsedLen = Number(fmt.contentLength || getUrlQueryParam(finalStreamUrl, 'clen') || probe.totalBytes || 0);
+          return {
+            url: finalStreamUrl,
+            headers: matchedHeaders,
+            bitrateKbps: fmt.bitrate ? Math.round(Number(fmt.bitrate) / 1000) : undefined,
+            mimeType: fmt.mimeType?.split(';')[0] || (fmt.itag === 18 ? 'video/mp4' : 'audio/mp4'),
+            itag: fmt.itag,
+            isAdaptive: fmt.itag !== 18,
+            requiresBoundedChunks: false,
+            contentLength: parsedLen > 0 ? parsedLen : undefined,
+            source: 'youtube_direct',
+          };
+        }
+        if (probe.state === 'unknown') {
+          if (host) timedOutHosts.add(host);
+          if (fmt.itag === 18) sawUnknown18 = true;
+        }
+      }
+    } catch (err) {
+      if (!signal?.aborted) {
+        console.warn(`[musicApi] ${wp.name} full decipher failed:`, err);
+      }
+    }
+    return null;
+  };
+
+  for (const wp of webProfiles) {
+    if (signal?.aborted) break;
+    const hit = await tryProfile(wp);
+    if (hit) return hit;
+    if (sawUnknown18) retryProfiles.push(wp);
+  }
+
+  for (const wp of retryProfiles.slice(0, 1)) {
+    if (signal?.aborted) break;
+    const hit = await tryProfile(wp);
+    if (hit) return hit;
+  }
+
+  return null;
+}
+
 async function fetchBackendStream(
   cleanId: string,
   signal?: AbortSignal
@@ -1643,8 +2361,21 @@ async function resolveStreamUncached(
 
   if (signal?.aborted) return null;
 
-  // Priority 2: Multi-client YouTube fallback (progressive itag 18 + InnerTube waterfall, verified with unbounded probe)
+  // Priority 2: Full-song YouTube cipher resolver (WEB_REMIX + MWEB with base.js sig/n + cpn, verified past 2.5 MB)
   if (!excludedSources.has('youtube_direct')) {
+    const fullStream = await resolveFullYouTubeAudioStream(
+      cleanId,
+      preferLowBitrate,
+      signal,
+      excludeAdaptive,
+      excludeItags
+    );
+    if (signal?.aborted) return null;
+    if (fullStream?.url) {
+      return fullStream;
+    }
+
+    // Priority 3: Multi-client InnerTube fallback (HLS / unencrypted clients, verified past 2.5 MB)
     const detailed = await resolveYouTubeDirectDetailed(
       cleanId,
       preferLowBitrate,
