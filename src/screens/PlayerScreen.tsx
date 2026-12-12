@@ -879,6 +879,7 @@ export function PlayerScreen({ navigation }: any) {
         } : null}
         currentPosition={displayPosition}
         duration={effectiveDuration}
+        onSeek={handleSeek}
       />
     </View>
     </SafeErrorBoundary>

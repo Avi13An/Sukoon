@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
@@ -6,23 +6,26 @@ import {
   Modal,
   TouchableOpacity,
   FlatList,
+  ScrollView,
   ActivityIndicator,
   Alert,
   Image,
+  PanResponder,
 } from 'react-native';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import TrackPlayer, { useIsPlaying } from '@rntp/player';
+import TrackPlayer, { useIsPlaying, useProgress } from '@rntp/player';
 import { createAudioPlayer } from 'expo-audio';
 import { TrackMetadata, StudioRecording } from '../utils/storage';
 import { getLyricsWithSource, ParsedLyrics, LyricLine } from '../services/lyricsService';
-import { 
-  startRecording, 
-  pauseRecording, 
-  resumeRecording, 
+import {
+  startRecording,
+  pauseRecording,
+  resumeRecording,
   finishVocalTake,
   saveRecording,
   discardRecording,
-  shareRecording 
+  shareRecording,
 } from '../services/recordingService';
 import { showToast } from './ToastNotification';
 
@@ -32,18 +35,144 @@ interface Props {
   track: TrackMetadata | null;
   currentPosition: number;
   duration?: number;
+  onSeek?: (seconds: number) => void | Promise<void>;
 }
 
 type StudioState = 'idle' | 'recording' | 'paused' | 'stopped' | 'saved';
 
-export function KaraokeStudioModal({
+const LINE_HEIGHT = 76;
+
+function KaraokeStudioContent({
   visible,
   onClose,
   track,
   currentPosition,
   duration,
+  onSeek,
 }: Props) {
+  const insets = useSafeAreaInsets();
   const isPlaying = useIsPlaying();
+  const liveProgress = useProgress(200);
+
+  const [lyricsData, setLyricsData] = useState<ParsedLyrics | null>(null);
+  const [containerHeight, setContainerHeight] = useState(260);
+  const verticalPadding = Math.max(12, (containerHeight - LINE_HEIGHT) / 2);
+  const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
+  const [studioState, setStudioState] = useState<StudioState>('idle');
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [vocalTake, setVocalTake] = useState<{ localUri: string; durationSeconds: number } | null>(null);
+  const [lastSavedRecording, setLastSavedRecording] = useState<StudioRecording | null>(null);
+  const [isPreviewPlaying, setIsPreviewPlaying] = useState<boolean>(false);
+
+  // Interactive Backing-Track Scrubber State
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubPosition, setScrubPosition] = useState(0);
+  const [optimisticSeekPos, setOptimisticSeekPos] = useState<number | null>(null);
+
+  const flatListRef = useRef<FlatList<LyricLine>>(null);
+  const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const previewPlayerRef = useRef<any>(null);
+  const optimisticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const studioStateRef = useRef<StudioState>(studioState);
+  studioStateRef.current = studioState;
+
+  const sliderWidthRef = useRef<number>(1);
+  const grantXRef = useRef<number>(0);
+  const scrubPosRef = useRef<number>(0);
+
+  const safeDuration = Math.max(
+    duration && duration > 0 ? duration : 0,
+    liveProgress.duration > 0 ? liveProgress.duration : 0,
+    typeof track?.duration === 'number' && track.duration > 0 ? track.duration : 0,
+    1
+  );
+  const rawTrackPos = currentPosition > 0 ? currentPosition : liveProgress.position;
+  const clampedTrackPos = Math.max(0, Math.min(safeDuration, rawTrackPos || 0));
+
+  const effectivePosition = isScrubbing
+    ? scrubPosition
+    : optimisticSeekPos !== null
+      ? optimisticSeekPos
+      : clampedTrackPos;
+
+  const progressPercent = safeDuration > 0
+    ? Math.max(0, Math.min(100, (effectivePosition / safeDuration) * 100))
+    : 0;
+
+  const safeDurationRef = useRef(safeDuration);
+  safeDurationRef.current = safeDuration;
+  const onSeekRef = useRef(onSeek);
+  onSeekRef.current = onSeek;
+
+  const clearOptimisticHold = () => {
+    if (optimisticTimerRef.current) {
+      clearTimeout(optimisticTimerRef.current);
+      optimisticTimerRef.current = null;
+    }
+  };
+
+  const performSeek = useCallback(async (targetSeconds: number) => {
+    const dur = safeDurationRef.current;
+    const clamped = Math.max(0, Math.min(dur, targetSeconds));
+    clearOptimisticHold();
+    scrubPosRef.current = clamped;
+    setScrubPosition(clamped);
+    setOptimisticSeekPos(clamped);
+
+    try {
+      if (onSeekRef.current) {
+        await onSeekRef.current(clamped);
+      } else {
+        await TrackPlayer.seekTo(clamped);
+      }
+    } catch (e) {
+      console.warn('[KaraokeStudio] Error seeking backing track:', e);
+    }
+
+    optimisticTimerRef.current = setTimeout(() => {
+      setOptimisticSeekPos(null);
+      optimisticTimerRef.current = null;
+    }, 450);
+  }, []);
+
+  const performSeekRef = useRef(performSeek);
+  performSeekRef.current = performSeek;
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (evt) => {
+          const width = Math.max(1, sliderWidthRef.current);
+          const dur = safeDurationRef.current;
+          const touchX = Math.max(0, Math.min(width, evt.nativeEvent.locationX));
+          grantXRef.current = touchX;
+          const pos = (touchX / width) * dur;
+          scrubPosRef.current = pos;
+          setIsScrubbing(true);
+          setScrubPosition(pos);
+        },
+        onPanResponderMove: (_evt, gestureState) => {
+          const width = Math.max(1, sliderWidthRef.current);
+          const dur = safeDurationRef.current;
+          const nextX = Math.max(0, Math.min(width, grantXRef.current + gestureState.dx));
+          const pos = (nextX / width) * dur;
+          scrubPosRef.current = pos;
+          setScrubPosition(pos);
+        },
+        onPanResponderRelease: async () => {
+          const target = scrubPosRef.current;
+          setIsScrubbing(false);
+          await performSeekRef.current(target);
+        },
+        onPanResponderTerminate: () => {
+          setIsScrubbing(false);
+        },
+      }),
+    []
+  );
 
   const toggleBgmPlayback = async () => {
     try {
@@ -57,21 +186,6 @@ export function KaraokeStudioModal({
     }
   };
 
-  const [lyricsData, setLyricsData] = useState<ParsedLyrics | null>(null);
-  const [containerHeight, setContainerHeight] = useState(300);
-  const LINE_HEIGHT = 78;
-  const verticalPadding = Math.max(0, (containerHeight - LINE_HEIGHT) / 2);
-  const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
-  const [studioState, setStudioState] = useState<StudioState>('idle');
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
-  const [vocalTake, setVocalTake] = useState<{ localUri: string; durationSeconds: number } | null>(null);
-  const [lastSavedRecording, setLastSavedRecording] = useState<StudioRecording | null>(null);
-  const [isPreviewPlaying, setIsPreviewPlaying] = useState<boolean>(false);
-
-  const flatListRef = useRef<FlatList<LyricLine>>(null);
-  const timerIntervalRef = useRef<any>(null);
-  const previewPlayerRef = useRef<any>(null);
-
   // Load lyrics when modal opens
   useEffect(() => {
     if (visible && track) {
@@ -79,6 +193,9 @@ export function KaraokeStudioModal({
     } else {
       cleanupStudio();
     }
+    return () => {
+      clearOptimisticHold();
+    };
   }, [visible, track?.id]);
 
   // Recording Timer
@@ -140,7 +257,10 @@ export function KaraokeStudioModal({
 
   const cleanupStudio = () => {
     stopPreviewPlayer();
-    if (studioState === 'recording' || studioState === 'paused') {
+    clearOptimisticHold();
+    setIsScrubbing(false);
+    setOptimisticSeekPos(null);
+    if (studioStateRef.current === 'recording' || studioStateRef.current === 'paused') {
       discardRecording().catch(() => {});
     }
     setStudioState('idle');
@@ -149,10 +269,10 @@ export function KaraokeStudioModal({
     setLastSavedRecording(null);
   };
 
-  // Synced Lyrics active line calculation
+  // Synced Lyrics active line calculation (reflects scrubbed position in real time)
   let activeLineIndex = -1;
   if (lyricsData?.lines && lyricsData.lines.length > 0) {
-    const idx = lyricsData.lines.findIndex((line) => line.time > currentPosition) - 1;
+    const idx = lyricsData.lines.findIndex((line) => line.time > effectivePosition) - 1;
     if (idx === -2) {
       activeLineIndex = lyricsData.lines.length - 1;
     } else {
@@ -163,18 +283,16 @@ export function KaraokeStudioModal({
   useEffect(() => {
     if (activeLineIndex < 0 || !lyricsData?.lines || lyricsData.lines.length === 0) return;
 
-    const targetOffset = activeLineIndex * LINE_HEIGHT;
-
+    const targetOffset = Math.max(0, activeLineIndex * LINE_HEIGHT);
     flatListRef.current?.scrollToOffset({
       offset: targetOffset,
-      animated: true,
+      animated: !isScrubbing,
     });
-  }, [activeLineIndex, containerHeight]);
+  }, [activeLineIndex, containerHeight, isScrubbing]);
 
   // Recording Controls
   const handleStartRecord = async () => {
     try {
-      // Ensure backing music is playing for vocal cue
       try {
         await TrackPlayer.play();
       } catch {}
@@ -264,9 +382,9 @@ export function KaraokeStudioModal({
       'Are you sure you want to discard this vocal take?',
       [
         { text: 'Cancel', style: 'cancel' },
-        { 
-          text: 'Discard', 
-          style: 'destructive', 
+        {
+          text: 'Discard',
+          style: 'destructive',
           onPress: async () => {
             stopPreviewPlayer();
             if (vocalTake?.localUri) {
@@ -277,7 +395,7 @@ export function KaraokeStudioModal({
             setVocalTake(null);
             setStudioState('idle');
             setElapsedSeconds(0);
-          } 
+          },
         },
       ]
     );
@@ -290,14 +408,14 @@ export function KaraokeStudioModal({
         'Stop and discard active recording before leaving the studio?',
         [
           { text: 'Keep Recording', style: 'cancel' },
-          { 
-            text: 'Leave Studio', 
-            style: 'destructive', 
+          {
+            text: 'Leave Studio',
+            style: 'destructive',
             onPress: () => {
               cleanupStudio();
               onClose();
-            } 
-          }
+            },
+          },
         ]
       );
     } else {
@@ -317,295 +435,398 @@ export function KaraokeStudioModal({
   };
 
   const formatTimer = (totalSeconds: number) => {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
+    const safe = Math.max(0, Math.floor(totalSeconds || 0));
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
+  const formatTrackTime = (seconds: number) => {
+    if (!seconds || isNaN(seconds) || seconds < 0) return '0:00';
+    const totalSecs = Math.floor(seconds);
+    const hours = Math.floor(totalSecs / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+    const formattedSecs = secs < 10 ? `0${secs}` : `${secs}`;
+    if (hours > 0) {
+      const formattedMins = mins < 10 ? `0${mins}` : `${mins}`;
+      return `${hours}:${formattedMins}:${formattedSecs}`;
+    }
+    return `${mins}:${formattedSecs}`;
+  };
+
+  const topSafePadding = Math.max(insets.top, 12);
+  const bottomSafePadding = Math.max(insets.bottom, 12);
+
   return (
-    <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={handleClose}>
-      <View style={styles.container}>
-        {/* Top Header */}
-        <View style={styles.header}>
-          <TouchableOpacity style={styles.closeBtn} onPress={handleClose} activeOpacity={0.7}>
-            <Ionicons name="close" size={24} color="#ffffff" />
-          </TouchableOpacity>
-          <View style={styles.headerTitleContainer}>
-            <View style={styles.badgeRow}>
-              <View style={styles.studioBadge}>
-                <Ionicons name="mic" size={12} color="#ff3b30" />
-                <Text style={styles.studioBadgeText}>STUDIO MODE</Text>
-              </View>
-              {studioState === 'recording' && (
-                <View style={styles.liveBadge}>
-                  <View style={styles.redDot} />
-                  <Text style={styles.liveBadgeText}>REC {formatTimer(elapsedSeconds)}</Text>
-                </View>
-              )}
-              {studioState === 'paused' && (
-                <View style={[styles.liveBadge, { backgroundColor: 'rgba(255, 179, 0, 0.2)' }]}>
-                  <Text style={[styles.liveBadgeText, { color: '#ffb300' }]}>PAUSED</Text>
-                </View>
-              )}
-            </View>
-            <Text style={styles.trackTitle} numberOfLines={1}>
-              {track?.title || 'Sing Along Studio'}
-            </Text>
-            <Text style={styles.trackArtist} numberOfLines={1}>
-              {track?.artist || 'Sukoon Voice Recording'}
-            </Text>
-          </View>
-        </View>
-
-        {/* BGM Cueing & Play/Pause Bar */}
-        <View style={styles.bgmBar}>
-          <TouchableOpacity 
-            onPress={toggleBgmPlayback} 
-            activeOpacity={0.7} 
-            style={styles.bgmPlayBtn}
-          >
-            <Ionicons 
-              name={isPlaying ? "pause-circle" : "play-circle"} 
-              size={36} 
-              color="#00ffcc" 
-            />
-          </TouchableOpacity>
-          <View style={styles.bgmTrackInfo}>
-            <Text style={styles.bgmTrackTitle} numberOfLines={1}>
-              {track?.title || 'Backing Music'}
-            </Text>
-            <Text style={styles.bgmTrackArtist} numberOfLines={1}>
-              {isPlaying ? 'Backing track playing' : 'Tap to cue backing music'}
-            </Text>
-          </View>
-          <View style={styles.liveHifiBadge}>
-            <Ionicons name="sparkles" size={12} color="#00ffcc" />
-            <Text style={styles.liveHifiBadgeText}>RAW 44.1kHz</Text>
-          </View>
-        </View>
-
-        {/* Synced Lyrics Live Teleprompter */}
-        <View 
-          style={[styles.teleprompterContainer, { flex: 1, width: '100%', overflow: 'hidden' }]}
-          onLayout={(e) => {
-            const { height: h } = e.nativeEvent.layout;
-            if (h > 50) {
-              setContainerHeight(h);
-            }
-          }}
+    <View style={styles.container}>
+      {/* 1. Fixed Top Header */}
+      <View style={[styles.header, { paddingTop: topSafePadding + 4 }]}>
+        <TouchableOpacity
+          style={styles.closeBtn}
+          onPress={handleClose}
+          activeOpacity={0.7}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
         >
-          {isLoadingLyrics ? (
-            <View style={styles.centerContainer}>
-              <ActivityIndicator size="large" color="#00ffcc" />
-              <Text style={styles.loadingText}>Loading synced karaoke lyrics...</Text>
+          <Ionicons name="close" size={22} color="#ffffff" />
+        </TouchableOpacity>
+
+        <View style={styles.headerTitleContainer}>
+          <View style={styles.badgeRow}>
+            <View style={styles.studioBadge}>
+              <Ionicons name="mic" size={11} color="#ff3b30" />
+              <Text style={styles.studioBadgeText}>STUDIO MODE</Text>
             </View>
-          ) : lyricsData?.lines && lyricsData.lines.length > 0 ? (
-            <FlatList
-              ref={flatListRef}
-              data={lyricsData.lines}
-              keyExtractor={(_, index) => index.toString()}
-              contentContainerStyle={{
-                paddingTop: verticalPadding,
-                paddingBottom: verticalPadding,
-                paddingHorizontal: 20,
-              }}
-              getItemLayout={(_, index) => ({
-                length: LINE_HEIGHT,
-                offset: LINE_HEIGHT * index,
-                index,
-              })}
-              showsVerticalScrollIndicator={false}
-              renderItem={({ item, index }) => {
-                const isActive = index === activeLineIndex;
-                return (
-                  <View 
-                    style={[
-                      styles.lyricRow, 
-                      { height: LINE_HEIGHT, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 0, overflow: 'visible' },
-                      isActive && styles.activeLyricRow
-                    ]}
-                  >
-                    <Text 
-                      numberOfLines={2}
-                      style={[
-                        styles.lyricText,
-                        isActive && styles.activeLyricText,
-                        {
-                          fontSize: isActive ? 21 : 16,
-                          lineHeight: isActive ? 26 : 22,
-                          textAlign: 'center',
-                          includeFontPadding: false,
-                        }
-                      ]}
-                    >
-                      {item.text}
-                    </Text>
-                  </View>
-                );
-              }}
-            />
-          ) : lyricsData?.plainLyrics ? (
-            <View style={styles.plainLyricsContainer}>
-              <Text style={styles.plainLyricsText}>{lyricsData.plainLyrics}</Text>
+            <View style={styles.liveHifiBadge}>
+              <Ionicons name="sparkles" size={10} color="#00ffcc" />
+              <Text style={styles.liveHifiBadgeText}>RAW 44.1kHz</Text>
             </View>
-          ) : (
-            <View style={styles.centerContainer}>
-              <Ionicons name="mic-outline" size={44} color="#444444" />
-              <Text style={styles.noLyricsText}>No synced lyrics found for this track.</Text>
-              <Text style={styles.noLyricsSubtext}>You can still sing and capture your studio vocal take!</Text>
-            </View>
-          )}
-        </View>
-
-        {/* Studio Bottom Recording Bar */}
-        <View style={styles.recordingConsole}>
-          {studioState === 'saved' ? (
-            <View style={styles.savedCard}>
-              <View style={styles.savedHeaderRow}>
-                {track?.artwork ? (
-                  <Image source={{ uri: track.artwork }} style={styles.savedCoverImg} />
-                ) : (
-                  <View style={styles.savedIconBox}>
-                    <Ionicons name="mic" size={24} color="#00ffcc" />
-                  </View>
-                )}
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Text style={styles.savedTitle}>Vocal Take Saved!</Text>
-                  <Text style={styles.savedSubtitle} numberOfLines={1}>
-                    {track?.title} ({formatTimer(lastSavedRecording?.durationSeconds || elapsedSeconds)})
-                  </Text>
-                </View>
+            {studioState === 'recording' && (
+              <View style={styles.liveBadge}>
+                <View style={styles.redDot} />
+                <Text style={styles.liveBadgeText}>REC {formatTimer(elapsedSeconds)}</Text>
               </View>
-
-              <View style={styles.savedActionsRow}>
-                <TouchableOpacity style={styles.shareTakeBtn} onPress={handleShare} activeOpacity={0.8}>
-                  <Ionicons name="share-social-outline" size={16} color="#ffffff" />
-                  <Text style={styles.shareTakeBtnText}>Share Audio</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity 
-                  style={styles.newTakeBtn} 
-                  onPress={() => {
-                    stopPreviewPlayer();
-                    setStudioState('idle');
-                    setElapsedSeconds(0);
-                    setVocalTake(null);
-                    setLastSavedRecording(null);
-                  }}
-                  activeOpacity={0.8}
-                >
-                  <Ionicons name="refresh" size={15} color="#00ffcc" />
-                  <Text style={[styles.newTakeBtnText, { color: '#00ffcc' }]}>New Take</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity 
-                  style={styles.doneBtn} 
-                  onPress={handleClose}
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.doneBtnText}>Done</Text>
-                </TouchableOpacity>
+            )}
+            {studioState === 'paused' && (
+              <View style={[styles.liveBadge, { backgroundColor: 'rgba(255, 179, 0, 0.2)' }]}>
+                <Text style={[styles.liveBadgeText, { color: '#ffb300' }]}>PAUSED</Text>
               </View>
-            </View>
-          ) : studioState === 'stopped' ? (
-            /* PREVIEW PLAYER CARD */
-            <View style={styles.previewCard}>
-              <View style={styles.previewHeaderRow}>
-                <TouchableOpacity 
-                  style={styles.previewPlayBtn} 
-                  onPress={togglePreviewPlayback} 
-                  activeOpacity={0.8}
-                >
-                  <Ionicons 
-                    name={isPreviewPlaying ? "pause" : "play"} 
-                    size={22} 
-                    color="#000000" 
-                  />
-                </TouchableOpacity>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Text style={styles.previewTitle}>Preview Vocal Take</Text>
-                  <Text style={styles.previewSubtitle}>
-                    Duration: {formatTimer(vocalTake?.durationSeconds || elapsedSeconds)} • Raw Studio Mic Take
-                  </Text>
-                </View>
-                <View style={styles.waveformSimulation}>
-                  <View style={[styles.waveBar, { height: 14 }]} />
-                  <View style={[styles.waveBar, { height: 22 }]} />
-                  <View style={[styles.waveBar, { height: 18 }]} />
-                  <View style={[styles.waveBar, { height: 26 }]} />
-                  <View style={[styles.waveBar, { height: 12 }]} />
-                </View>
-              </View>
-
-              <View style={styles.previewActionsRow}>
-                <TouchableOpacity 
-                  style={styles.discardBtn} 
-                  onPress={handleDiscardTake} 
-                  activeOpacity={0.8}
-                >
-                  <Ionicons name="trash-outline" size={16} color="#ff3b30" />
-                  <Text style={styles.discardBtnText}>Discard</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity 
-                  style={styles.saveTakeMainBtn} 
-                  onPress={handleSaveTake} 
-                  activeOpacity={0.85}
-                >
-                  <Ionicons name="checkmark-circle" size={18} color="#000000" />
-                  <Text style={styles.saveTakeMainBtnText}>Save Take</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          ) : (
-            <View style={styles.controlsRow}>
-              {/* Left secondary button: Discard (visible during record/pause) */}
-              <View style={styles.sideBtnSlot}>
-                {(studioState === 'recording' || studioState === 'paused') && (
-                  <TouchableOpacity style={styles.secondaryCircleBtn} onPress={handleDiscardTake} activeOpacity={0.7}>
-                    <Ionicons name="trash-outline" size={20} color="#ff3b30" />
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {/* Center Main Record / Stop Button */}
-              <View style={styles.centerBtnSlot}>
-                {studioState === 'idle' ? (
-                  <TouchableOpacity style={styles.recordMainBtn} onPress={handleStartRecord} activeOpacity={0.85}>
-                    <View style={styles.recordInnerCircle}>
-                      <Ionicons name="mic" size={32} color="#ffffff" />
-                    </View>
-                  </TouchableOpacity>
-                ) : (
-                  <TouchableOpacity style={styles.stopMainBtn} onPress={handleStopRecording} activeOpacity={0.85}>
-                    <View style={styles.stopInnerSquare} />
-                  </TouchableOpacity>
-                )}
-                <Text style={styles.recordPromptText}>
-                  {studioState === 'idle' 
-                    ? 'Tap to Record' 
-                    : studioState === 'recording' 
-                      ? 'Tap to Finish Take' 
-                      : 'Take Paused'}
-                </Text>
-              </View>
-
-              {/* Right secondary button: Pause / Resume */}
-              <View style={styles.sideBtnSlot}>
-                {(studioState === 'recording' || studioState === 'paused') && (
-                  <TouchableOpacity style={styles.secondaryCircleBtn} onPress={handlePauseResume} activeOpacity={0.7}>
-                    <Ionicons 
-                      name={studioState === 'recording' ? 'pause' : 'play'} 
-                      size={20} 
-                      color="#00ffcc" 
-                    />
-                  </TouchableOpacity>
-                )}
-              </View>
-            </View>
-          )}
+            )}
+          </View>
+          <Text style={styles.trackTitle} numberOfLines={1}>
+            {track?.title || 'Sing Along Studio'}
+          </Text>
+          <Text style={styles.trackArtist} numberOfLines={1}>
+            {track?.artist || 'Sukoon Voice Recording'}
+          </Text>
         </View>
       </View>
+
+      {/* 2. Flexible Lyrics / Teleprompter Container (zero collision on any screen height) */}
+      <View
+        style={styles.teleprompterContainer}
+        onLayout={(e) => {
+          const { height: h } = e.nativeEvent.layout;
+          if (h > 40) {
+            setContainerHeight(h);
+          }
+        }}
+      >
+        {isLoadingLyrics ? (
+          <View style={styles.centerContainer}>
+            <ActivityIndicator size="large" color="#00ffcc" />
+            <Text style={styles.loadingText}>Loading synced karaoke lyrics...</Text>
+          </View>
+        ) : lyricsData?.lines && lyricsData.lines.length > 0 ? (
+          <FlatList
+            ref={flatListRef}
+            data={lyricsData.lines}
+            keyExtractor={(_, index) => index.toString()}
+            contentContainerStyle={{
+              paddingTop: verticalPadding,
+              paddingBottom: verticalPadding,
+              paddingHorizontal: 16,
+            }}
+            getItemLayout={(_, index) => ({
+              length: LINE_HEIGHT,
+              offset: LINE_HEIGHT * index,
+              index,
+            })}
+            showsVerticalScrollIndicator={false}
+            renderItem={({ item, index }) => {
+              const isActive = index === activeLineIndex;
+              return (
+                <TouchableOpacity
+                  activeOpacity={0.75}
+                  onPress={() => performSeek(item.time)}
+                  style={[
+                    styles.lyricRow,
+                    { height: LINE_HEIGHT },
+                    isActive && styles.activeLyricRow,
+                  ]}
+                >
+                  <Text
+                    numberOfLines={2}
+                    style={[
+                      styles.lyricText,
+                      isActive && styles.activeLyricText,
+                      {
+                        fontSize: isActive ? 20 : 15,
+                        lineHeight: isActive ? 26 : 21,
+                      },
+                    ]}
+                  >
+                    {item.text}
+                  </Text>
+                </TouchableOpacity>
+              );
+            }}
+          />
+        ) : lyricsData?.plainLyrics ? (
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={styles.plainLyricsContainer}
+            showsVerticalScrollIndicator={false}
+          >
+            <Text style={styles.plainLyricsText}>{lyricsData.plainLyrics}</Text>
+          </ScrollView>
+        ) : (
+          <View style={styles.centerContainer}>
+            <Ionicons name="mic-outline" size={40} color="#444444" />
+            <Text style={styles.noLyricsText}>No synced lyrics found for this track.</Text>
+            <Text style={styles.noLyricsSubtext}>You can still cue the backing track and capture your studio vocal take!</Text>
+          </View>
+        )}
+      </View>
+
+      {/* 3. Seamless Backing-Track Transport Strip (Scrubber + -5s / Play-Pause / +5s) */}
+      <View style={styles.backingControlCard}>
+        <View style={styles.backingHeaderRow}>
+          <View style={styles.backingStatusLeft}>
+            <View
+              style={[
+                styles.backingStatusDot,
+                { backgroundColor: isPlaying ? '#00ffcc' : '#555560' },
+              ]}
+            />
+            <Text style={styles.backingLabel}>BACKING TRACK</Text>
+          </View>
+          <Text style={[styles.backingStateText, isPlaying && { color: '#00ffcc' }]}>
+            {isScrubbing ? 'Scrubbing' : isPlaying ? 'Playing' : 'Paused'}
+          </Text>
+        </View>
+
+        {/* Interactive Tap & Drag Scrubber */}
+        <View
+          collapsable={false}
+          style={styles.scrubberInteractiveArea}
+          hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
+          onLayout={(e) => {
+            const w = e.nativeEvent.layout.width;
+            if (w > 0) sliderWidthRef.current = w;
+          }}
+          {...panResponder.panHandlers}
+        >
+          <View pointerEvents="none" style={styles.scrubberTrackBg}>
+            <View style={[styles.scrubberTrackFill, { width: `${progressPercent}%` }]} />
+          </View>
+          <View
+            pointerEvents="none"
+            style={[
+              styles.scrubberThumb,
+              { left: `${progressPercent}%` },
+              isScrubbing && styles.scrubberThumbActive,
+            ]}
+          />
+        </View>
+
+        <View style={styles.timeRow}>
+          <Text style={styles.timeText}>{formatTrackTime(effectivePosition)}</Text>
+          <Text style={styles.timeText}>{formatTrackTime(safeDuration)}</Text>
+        </View>
+
+        {/* Quick Precision Jump & Play/Pause Row */}
+        <View style={styles.transportButtonsRow}>
+          <TouchableOpacity
+            style={styles.skipPillBtn}
+            onPress={() => performSeek(effectivePosition - 5)}
+            activeOpacity={0.75}
+            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          >
+            <Ionicons name="play-back" size={14} color="#ffffff" />
+            <Text style={styles.skipPillText}>-5s</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.bgmPlayPauseBtn,
+              isPlaying ? styles.bgmPlayPauseBtnActive : styles.bgmPlayPauseBtnPaused,
+            ]}
+            onPress={toggleBgmPlayback}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name={isPlaying ? 'pause' : 'play'}
+              size={17}
+              color={isPlaying ? '#00ffcc' : '#000000'}
+            />
+            <Text
+              style={isPlaying ? styles.bgmPlayPauseTextActive : styles.bgmPlayPauseTextPaused}
+              numberOfLines={1}
+            >
+              {isPlaying ? 'Pause Track' : 'Play Track'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.skipPillBtn}
+            onPress={() => performSeek(effectivePosition + 5)}
+            activeOpacity={0.75}
+            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          >
+            <Text style={styles.skipPillText}>+5s</Text>
+            <Ionicons name="play-forward" size={14} color="#ffffff" />
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* 4. Vocal Recording Controls Dock (safe-area anchored) */}
+      <View style={[styles.recordingConsole, { paddingBottom: bottomSafePadding }]}>
+        {studioState === 'saved' ? (
+          <View style={styles.savedCard}>
+            <View style={styles.savedHeaderRow}>
+              {track?.artwork ? (
+                <Image source={{ uri: track.artwork }} style={styles.savedCoverImg} />
+              ) : (
+                <View style={styles.savedIconBox}>
+                  <Ionicons name="mic" size={24} color="#00ffcc" />
+                </View>
+              )}
+              <View style={{ flex: 1, marginLeft: 12 }}>
+                <Text style={styles.savedTitle}>Vocal Take Saved!</Text>
+                <Text style={styles.savedSubtitle} numberOfLines={1}>
+                  {track?.title} ({formatTimer(lastSavedRecording?.durationSeconds || elapsedSeconds)})
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.savedActionsRow}>
+              <TouchableOpacity style={styles.shareTakeBtn} onPress={handleShare} activeOpacity={0.8}>
+                <Ionicons name="share-social-outline" size={16} color="#ffffff" />
+                <Text style={styles.shareTakeBtnText}>Share Audio</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.newTakeBtn}
+                onPress={() => {
+                  stopPreviewPlayer();
+                  setStudioState('idle');
+                  setElapsedSeconds(0);
+                  setVocalTake(null);
+                  setLastSavedRecording(null);
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="refresh" size={15} color="#00ffcc" />
+                <Text style={[styles.newTakeBtnText, { color: '#00ffcc' }]}>New Take</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.doneBtn}
+                onPress={handleClose}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.doneBtnText}>Done</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : studioState === 'stopped' ? (
+          <View style={styles.previewCard}>
+            <View style={styles.previewHeaderRow}>
+              <TouchableOpacity
+                style={styles.previewPlayBtn}
+                onPress={togglePreviewPlayback}
+                activeOpacity={0.8}
+              >
+                <Ionicons
+                  name={isPreviewPlaying ? 'pause' : 'play'}
+                  size={22}
+                  color="#000000"
+                />
+              </TouchableOpacity>
+              <View style={{ flex: 1, marginLeft: 12 }}>
+                <Text style={styles.previewTitle}>Preview Vocal Take</Text>
+                <Text style={styles.previewSubtitle}>
+                  Duration: {formatTimer(vocalTake?.durationSeconds || elapsedSeconds)} • Raw Studio Mic Take
+                </Text>
+              </View>
+              <View style={styles.waveformSimulation}>
+                <View style={[styles.waveBar, { height: 14 }]} />
+                <View style={[styles.waveBar, { height: 22 }]} />
+                <View style={[styles.waveBar, { height: 18 }]} />
+                <View style={[styles.waveBar, { height: 26 }]} />
+                <View style={[styles.waveBar, { height: 12 }]} />
+              </View>
+            </View>
+
+            <View style={styles.previewActionsRow}>
+              <TouchableOpacity
+                style={styles.discardBtn}
+                onPress={handleDiscardTake}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="trash-outline" size={16} color="#ff3b30" />
+                <Text style={styles.discardBtnText}>Discard</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.saveTakeMainBtn}
+                onPress={handleSaveTake}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="checkmark-circle" size={18} color="#000000" />
+                <Text style={styles.saveTakeMainBtnText}>Save Take</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : (
+          <View style={styles.controlsRow}>
+            {/* Left secondary button: Discard (visible during record/pause) */}
+            <View style={styles.sideBtnSlot}>
+              {(studioState === 'recording' || studioState === 'paused') && (
+                <TouchableOpacity style={styles.secondaryCircleBtn} onPress={handleDiscardTake} activeOpacity={0.7}>
+                  <Ionicons name="trash-outline" size={20} color="#ff3b30" />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {/* Center Main Record / Stop Button */}
+            <View style={styles.centerBtnSlot}>
+              {studioState === 'idle' ? (
+                <TouchableOpacity style={styles.recordMainBtn} onPress={handleStartRecord} activeOpacity={0.85}>
+                  <View style={styles.recordInnerCircle}>
+                    <Ionicons name="mic" size={30} color="#ffffff" />
+                  </View>
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity style={styles.stopMainBtn} onPress={handleStopRecording} activeOpacity={0.85}>
+                  <View style={styles.stopInnerSquare} />
+                </TouchableOpacity>
+              )}
+              <Text style={styles.recordPromptText}>
+                {studioState === 'idle'
+                  ? 'Tap to Record'
+                  : studioState === 'recording'
+                    ? 'Tap to Finish Take'
+                    : 'Take Paused'}
+              </Text>
+            </View>
+
+            {/* Right secondary button: Pause / Resume vocal take */}
+            <View style={styles.sideBtnSlot}>
+              {(studioState === 'recording' || studioState === 'paused') && (
+                <TouchableOpacity style={styles.secondaryCircleBtn} onPress={handlePauseResume} activeOpacity={0.7}>
+                  <Ionicons
+                    name={studioState === 'recording' ? 'pause' : 'play'}
+                    size={20}
+                    color="#00ffcc"
+                  />
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
+
+export function KaraokeStudioModal(props: Props) {
+  return (
+    <Modal visible={props.visible} animationType="slide" transparent={false} onRequestClose={props.onClose}>
+      <SafeAreaProvider>
+        <KaraokeStudioContent {...props} />
+      </SafeAreaProvider>
     </Modal>
   );
 }
@@ -616,11 +837,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#000000',
   },
   header: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 48,
-    paddingHorizontal: 20,
-    paddingBottom: 12,
+    paddingHorizontal: 16,
+    paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: '#222226',
     backgroundColor: '#0a0a0c',
@@ -635,12 +856,13 @@ const styles = StyleSheet.create({
   },
   headerTitleContainer: {
     flex: 1,
-    marginLeft: 14,
+    marginLeft: 12,
   },
   badgeRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
     marginBottom: 4,
   },
   studioBadge: {
@@ -660,12 +882,28 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.5,
   },
+  liveHifiBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(0, 255, 204, 0.1)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: 'rgba(0, 255, 204, 0.2)',
+  },
+  liveHifiBadgeText: {
+    color: '#00ffcc',
+    fontSize: 10,
+    fontWeight: '800',
+  },
   liveBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     backgroundColor: 'rgba(255, 59, 48, 0.2)',
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 4,
   },
@@ -677,62 +915,25 @@ const styles = StyleSheet.create({
   },
   liveBadgeText: {
     color: '#ff3b30',
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   trackTitle: {
     color: '#ffffff',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: 'bold',
   },
   trackArtist: {
-    color: '#888888',
-    fontSize: 13,
-  },
-  bgmBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    backgroundColor: '#0e0e12',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#1e1e24',
-  },
-  bgmPlayBtn: {
-    marginRight: 10,
-  },
-  bgmTrackInfo: {
-    flex: 1,
-  },
-  bgmTrackTitle: {
-    color: '#ffffff',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  bgmTrackArtist: {
     color: '#888896',
-    fontSize: 11,
-    marginTop: 1,
-  },
-  liveHifiBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(0, 255, 204, 0.1)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(0, 255, 204, 0.2)',
-  },
-  liveHifiBadgeText: {
-    color: '#00ffcc',
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 12,
   },
   teleprompterContainer: {
     flex: 1,
-    paddingHorizontal: 20,
+    minHeight: 0,
+    width: '100%',
+    overflow: 'hidden',
+    paddingHorizontal: 16,
   },
   centerContainer: {
     flex: 1,
@@ -747,7 +948,7 @@ const styles = StyleSheet.create({
   },
   noLyricsText: {
     color: '#ffffff',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '600',
     marginTop: 12,
     textAlign: 'center',
@@ -760,44 +961,177 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   plainLyricsContainer: {
-    paddingVertical: 20,
+    paddingVertical: 18,
+    paddingHorizontal: 8,
   },
   plainLyricsText: {
     color: '#dddddd',
-    fontSize: 16,
-    lineHeight: 28,
+    fontSize: 15,
+    lineHeight: 26,
     textAlign: 'center',
   },
-  lyricsList: {
-    paddingVertical: 60,
-  },
   lyricRow: {
-    paddingVertical: 12,
-    alignItems: 'center',
     justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 12,
   },
   activeLyricRow: {
-    transform: [{ scale: 1.05 }],
+    transform: [{ scale: 1.04 }],
   },
   lyricText: {
     color: '#55555c',
-    fontSize: 18,
     fontWeight: '500',
     textAlign: 'center',
-    lineHeight: 26,
+    includeFontPadding: false,
   },
   activeLyricText: {
     color: '#00ffcc',
-    fontSize: 22,
     fontWeight: '800',
     textShadowColor: 'rgba(0, 255, 204, 0.4)',
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 8,
   },
+  backingControlCard: {
+    flexShrink: 0,
+    marginHorizontal: 16,
+    marginTop: 6,
+    marginBottom: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    backgroundColor: '#0e0e14',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  backingHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  backingStatusLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  backingStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  backingLabel: {
+    color: '#888896',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  backingStateText: {
+    color: '#666672',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  scrubberInteractiveArea: {
+    width: '100%',
+    minHeight: 32,
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  scrubberTrackBg: {
+    height: 4,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  scrubberTrackFill: {
+    height: '100%',
+    backgroundColor: '#00ffcc',
+    borderRadius: 2,
+  },
+  scrubberThumb: {
+    position: 'absolute',
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: '#ffffff',
+    borderWidth: 2,
+    borderColor: '#00ffcc',
+    marginLeft: -7,
+    top: 9,
+  },
+  scrubberThumbActive: {
+    transform: [{ scale: 1.25 }],
+  },
+  timeRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: -2,
+    marginBottom: 8,
+  },
+  timeText: {
+    color: '#9999a6',
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  transportButtonsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  skipPillBtn: {
+    minWidth: 74,
+    minHeight: 40,
+    paddingHorizontal: 14,
+    borderRadius: 20,
+    backgroundColor: '#181822',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  skipPillText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  bgmPlayPauseBtn: {
+    flex: 1,
+    maxWidth: 180,
+    minHeight: 42,
+    paddingHorizontal: 16,
+    borderRadius: 21,
+    borderWidth: 1.5,
+    borderColor: '#00ffcc',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  bgmPlayPauseBtnActive: {
+    backgroundColor: 'rgba(0, 255, 204, 0.12)',
+  },
+  bgmPlayPauseBtnPaused: {
+    backgroundColor: '#00ffcc',
+  },
+  bgmPlayPauseTextActive: {
+    color: '#00ffcc',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  bgmPlayPauseTextPaused: {
+    color: '#000000',
+    fontSize: 13,
+    fontWeight: '800',
+  },
   recordingConsole: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 36,
+    flexShrink: 0,
+    paddingHorizontal: 16,
+    paddingTop: 12,
     backgroundColor: '#0a0a0e',
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: '#222228',
@@ -827,9 +1161,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   recordMainBtn: {
-    width: 78,
-    height: 78,
-    borderRadius: 39,
+    width: 72,
+    height: 72,
+    borderRadius: 36,
     backgroundColor: 'rgba(255, 59, 48, 0.2)',
     borderWidth: 2,
     borderColor: '#ff3b30',
@@ -837,17 +1171,17 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   recordInnerCircle: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     backgroundColor: '#ff3b30',
     alignItems: 'center',
     justifyContent: 'center',
   },
   stopMainBtn: {
-    width: 78,
-    height: 78,
-    borderRadius: 39,
+    width: 72,
+    height: 72,
+    borderRadius: 36,
     backgroundColor: 'rgba(255, 59, 48, 0.2)',
     borderWidth: 2,
     borderColor: '#ff3b30',
@@ -855,28 +1189,28 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   stopInnerSquare: {
-    width: 28,
-    height: 28,
+    width: 26,
+    height: 26,
     borderRadius: 6,
     backgroundColor: '#ff3b30',
   },
   recordPromptText: {
-    color: '#888888',
+    color: '#888896',
     fontSize: 12,
     fontWeight: '600',
-    marginTop: 8,
+    marginTop: 6,
   },
   previewCard: {
     backgroundColor: '#121216',
     borderRadius: 14,
-    padding: 16,
+    padding: 14,
     borderWidth: 1,
     borderColor: '#282830',
   },
   previewHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 16,
+    marginBottom: 14,
   },
   previewPlayBtn: {
     width: 44,
@@ -946,24 +1280,24 @@ const styles = StyleSheet.create({
   savedCard: {
     backgroundColor: '#121216',
     borderRadius: 14,
-    padding: 16,
+    padding: 14,
     borderWidth: 1,
     borderColor: '#282830',
   },
   savedHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 14,
+    marginBottom: 12,
   },
   savedCoverImg: {
-    width: 46,
-    height: 46,
+    width: 44,
+    height: 44,
     borderRadius: 8,
     backgroundColor: '#222228',
   },
   savedIconBox: {
-    width: 46,
-    height: 46,
+    width: 44,
+    height: 44,
     borderRadius: 8,
     backgroundColor: 'rgba(0, 255, 204, 0.12)',
     alignItems: 'center',
@@ -971,12 +1305,12 @@ const styles = StyleSheet.create({
   },
   savedTitle: {
     color: '#ffffff',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: 'bold',
   },
   savedSubtitle: {
     color: '#aaaaaa',
-    fontSize: 13,
+    fontSize: 12,
     marginTop: 2,
   },
   savedActionsRow: {
