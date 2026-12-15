@@ -28,7 +28,8 @@ import {
   toggleSmartShuffle,
   getIsShuffleActive,
   subscribeToShuffle,
-  updateAmbientColorForTrack
+  updateAmbientColorForTrack,
+  handleRemotePlay
 } from '../services/TrackPlayerService';
 import { useAmbientColor } from '../hooks/useAmbientColor';
 import { downloadTrack, isTrackDownloaded, deleteDownloadedTrack } from '../services/downloadService';
@@ -363,7 +364,7 @@ export function PlayerScreen({ navigation }: any) {
         broadcastPartyAction('PAUSE');
       }
     } else {
-      await TrackPlayer.play();
+      await handleRemotePlay();
       if (partyStateRef.current.isActive) {
         broadcastPartyAction('PLAY');
       }

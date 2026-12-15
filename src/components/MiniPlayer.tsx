@@ -5,6 +5,7 @@ import { useNavigation, useRoute } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { subscribeToSyncStatus, disconnectSync } from '../services/syncService';
+import { handleRemotePlay } from '../services/TrackPlayerService';
 import { useBottomClearance, MINI_PLAYER_HEIGHT } from '../hooks/useBottomClearance';
 
 export interface MiniPlayerProps {
@@ -47,7 +48,7 @@ export function MiniPlayer({ bottom }: MiniPlayerProps = {}) {
     if (isPlaying) {
       await TrackPlayer.pause();
     } else {
-      await TrackPlayer.play();
+      await handleRemotePlay();
     }
   };
 

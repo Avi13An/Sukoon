@@ -14,6 +14,7 @@ import {
   getAudioStream,
   getResolvedStreamInfo,
   invalidateStreamCache,
+  isUrlNotExpired,
   registerTrackMetadata,
   getAlgorithmicRecommendations,
   resolveTrackForPlayback,
@@ -99,11 +100,22 @@ export function subscribeToAmbientColor(callback: (color: string) => void): () =
   };
 }
 
+const NATIVE_QUEUE_URL_MAX_AGE_MS = 20 * 60 * 1000; // 20 minutes
+
 let isPlayerSetup = false;
 let isListenersAttached = false;
 let isResolvingAutoplay = false;
+let resolvingAutoplayStartedAt = 0;
 let isLoadingTrack = false;
+let loadingStartedAt = 0;
+let suppressTransitionUntil = 0;
 let isAutoTransitioning = false;
+let autoTransitionStartedAt = 0;
+let lastAutoTransitionAt = 0;
+let isHandlingRemotePlay = false;
+let remotePlayStartedAt = 0;
+let isRefreshingNativeQueue = false;
+let refreshNativeQueueStartedAt = 0;
 let activeQueueSessionId = 0;
 let upNextQueue: TrackMetadata[] = [];
 let playbackHistory: TrackMetadata[] = [];
@@ -148,6 +160,101 @@ export function cleanTrackId(id?: string | null): string {
 
 let activePlayAbortController: AbortController | null = null;
 
+function getNativeItemUrlString(item: any): string {
+  if (!item) return '';
+  if (typeof item.url === 'string') return item.url;
+  if (item.url && typeof item.url.uri === 'string') return item.url.uri;
+  if (typeof item.uri === 'string') return item.uri;
+  return '';
+}
+
+function isNativeItemFresh(item: any): boolean {
+  if (!item) return false;
+  const uri = getNativeItemUrlString(item);
+  if (!uri) return false;
+  if (uri.startsWith('file://') || uri.startsWith('/')) return true;
+  if (!uri.startsWith('http')) return false;
+  if (!isUrlNotExpired(uri, 180_000)) return false;
+
+  const resolvedAtRaw = item?.extras?.resolvedAt;
+  const resolvedAt = typeof resolvedAtRaw === 'number' ? resolvedAtRaw : Number(resolvedAtRaw);
+  if (Number.isFinite(resolvedAt) && resolvedAt > 0 && Date.now() - resolvedAt > NATIVE_QUEUE_URL_MAX_AGE_MS) {
+    return false;
+  }
+  return true;
+}
+
+export async function refreshStaleNativeQueueItems(activeIndexInput?: number): Promise<void> {
+  if (isRefreshingNativeQueue && Date.now() - refreshNativeQueueStartedAt < 15000) {
+    return;
+  }
+  isRefreshingNativeQueue = true;
+  refreshNativeQueueStartedAt = Date.now();
+  try {
+    if (typeof (TrackPlayer as any).replaceMediaItem !== 'function') return;
+
+    const nativeQueue = await getNativeQueue();
+    if (!Array.isArray(nativeQueue) || nativeQueue.length === 0) return;
+
+    const activeIndex =
+      typeof activeIndexInput === 'number' ? activeIndexInput : ((await getNativeActiveIndex()) ?? 0);
+    const maxIdx = Math.min(nativeQueue.length - 1, activeIndex + 2);
+
+    for (let idx = activeIndex + 1; idx <= maxIdx; idx++) {
+      const item = nativeQueue[idx];
+      if (!item) continue;
+
+      const itemId = item.id || item.mediaId;
+      if (!itemId) continue;
+      const cleanItem = cleanTrackId(itemId);
+
+      const matchingTrack: TrackMetadata =
+        upNextQueue.find(
+          (t) => t?.id === itemId || (cleanItem && cleanTrackId(t?.id) === cleanItem)
+        ) || {
+          id: itemId,
+          title: item.title || 'Unknown Title',
+          artist: item.artist || 'Unknown Artist',
+          artwork: item.artwork || item.artworkUrl,
+          duration: item.duration,
+        };
+
+      const currentUrl = getNativeItemUrlString(item);
+      const localUri =
+        (await getPermanentLocalUri(matchingTrack)) ||
+        (await AudioCacheService.getCachedUri(matchingTrack.id));
+
+      if (localUri && currentUrl !== localUri) {
+        const latestQueue = await getNativeQueue();
+        const latestItem = latestQueue[idx];
+        const latestId = latestItem?.id || latestItem?.mediaId;
+        if (latestItem && (latestId === itemId || (cleanItem && cleanTrackId(latestId) === cleanItem))) {
+          await (TrackPlayer as any).replaceMediaItem(idx, formatForTrackPlayer(matchingTrack, localUri));
+        }
+        continue;
+      }
+
+      if (!isNativeItemFresh(item)) {
+        invalidateStreamCache(matchingTrack.id);
+        const freshStream = await resolveStreamInfo(matchingTrack, { bypassCache: true });
+        if (freshStream?.url) {
+          const latestQueue = await getNativeQueue();
+          const latestItem = latestQueue[idx];
+          const latestId = latestItem?.id || latestItem?.mediaId;
+          if (latestItem && (latestId === itemId || (cleanItem && cleanTrackId(latestId) === cleanItem))) {
+            await (TrackPlayer as any).replaceMediaItem(idx, formatForTrackPlayer(matchingTrack, freshStream));
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[TrackPlayerService] refreshStaleNativeQueueItems error:', err);
+  } finally {
+    isRefreshingNativeQueue = false;
+    refreshNativeQueueStartedAt = 0;
+  }
+}
+
 async function syncPrefetchedTrackIntoNativeQueue(
   originalTrack: TrackMetadata,
   resolvedTrack: TrackMetadata,
@@ -186,7 +293,7 @@ async function syncPrefetchedTrackIntoNativeQueue(
     const formattedLocal = formatForTrackPlayer(resolvedTrack, localUri);
 
     if (existingFutureIdx !== -1) {
-      const existingUrl = nativeQueue[existingFutureIdx]?.url;
+      const existingUrl = getNativeItemUrlString(nativeQueue[existingFutureIdx]);
       if (existingUrl !== localUri && typeof (TrackPlayer as any).replaceMediaItem === 'function') {
         await (TrackPlayer as any).replaceMediaItem(existingFutureIdx, formattedLocal);
       }
@@ -621,7 +728,7 @@ export function startStallWatchdog(trackId?: string) {
             await (TrackPlayer as any).setMediaItem(formatted);
             await TrackPlayer.play();
           } else {
-            await playTrack(updatedTrack, undefined, { fromQueue: true });
+            await playTrack(updatedTrack, undefined, { preserveQueue: true });
           }
 
           // Arm a second 12s window for the lightweight fallback stream
@@ -648,7 +755,15 @@ export function startStallWatchdog(trackId?: string) {
 
 export async function resolveStreamInfo(
   track: TrackMetadata,
-  options: { bypassCache?: boolean; preferLowBitrate?: boolean; forceFallback?: boolean; signal?: AbortSignal } = {}
+  options: {
+    bypassCache?: boolean;
+    preferLowBitrate?: boolean;
+    forceFallback?: boolean;
+    excludeAdaptive?: boolean;
+    excludeItags?: number[];
+    excludeSources?: Array<'youtube_direct' | 'saavn' | 'backend' | 'fallback'>;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<ResolvedAudioStream | null> {
   let currentTarget = track;
   registerTrackMetadata(track);
@@ -672,16 +787,21 @@ export async function resolveStreamInfo(
     }
   }
 
-  // 3. Direct non-expired URL on track (skip stale googlevideo.com and dead invidious proxies)
+  // 3. Direct non-expired URL on track (skip stale googlevideo.com, dead invidious proxies, and expiring links)
   if (!options.bypassCache && currentTarget.url) {
     const isGoogleVideo = currentTarget.url.includes('googlevideo.com');
     const isDeadProxy = currentTarget.url.includes('invidious.f5.si') || currentTarget.url.includes('yt.omada.cafe');
-    if (!isGoogleVideo && !isDeadProxy && currentTarget.url.startsWith('http')) {
+    if (
+      !isGoogleVideo &&
+      !isDeadProxy &&
+      currentTarget.url.startsWith('http') &&
+      isUrlNotExpired(currentTarget.url, 180_000)
+    ) {
       return { url: currentTarget.url, source: 'fallback' };
     }
   }
 
-  // 4. In-memory 30-min URL cache + progressive stream resolver
+  // 4. In-memory 20-min URL cache + progressive stream resolver
   try {
     const stream = await getResolvedStreamInfo(currentTarget.id, {
       title: currentTarget.title,
@@ -690,6 +810,9 @@ export async function resolveStreamInfo(
       bypassCache: options.bypassCache,
       preferLowBitrate: options.preferLowBitrate,
       forceFallback: options.forceFallback,
+      excludeAdaptive: options.excludeAdaptive,
+      excludeItags: options.excludeItags,
+      excludeSources: options.excludeSources,
       signal: options.signal,
     });
     if (stream?.url && (stream.url.startsWith('http') || stream.url.startsWith('file://'))) {
@@ -725,6 +848,7 @@ export async function resolveStreamUrl(track: TrackMetadata, bypassCache = false
 }
 
 let isMaintainingQueue = false;
+let maintainingQueueStartedAt = 0;
 
 function filterRadioQueue(candidates: TrackMetadata[], current: TrackMetadata): TrackMetadata[] {
   const normalize = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -878,15 +1002,18 @@ export async function maintainMinimumQueue(
     }
   } catch {}
   const assignedSessionId = typeof sessionId === 'number' ? sessionId : activeQueueSessionId;
-  if (isMaintainingQueue) return [];
+  if (isMaintainingQueue && Date.now() - maintainingQueueStartedAt < 20000) return [];
   if (!currentTrack) return [];
 
-  // If playlist queue is active and has tracks ahead, let playlist play through first
-  if (isPlaylistQueueActive && upNextQueue.length > 1) {
+  // If playlist queue has > 3 tracks ahead, keep playlist pure while seeding/refreshing next 2
+  if (isPlaylistQueueActive && upNextQueue.length > 3) {
     try {
       const nativeQueue = await getNativeQueue();
       const activeIndex = (await getNativeActiveIndex()) ?? 0;
-      const remainingAhead = nativeQueue.length - 1 - activeIndex;
+      await refreshStaleNativeQueueItems(activeIndex);
+      const updatedQueue = await getNativeQueue();
+      const updatedActiveIndex = (await getNativeActiveIndex()) ?? activeIndex;
+      const remainingAhead = updatedQueue.length - 1 - updatedActiveIndex;
 
       if (remainingAhead < 2 && upNextQueue.length > 0) {
         const readyPayloads: any[] = [];
@@ -905,13 +1032,14 @@ export async function maintainMinimumQueue(
     return [];
   }
 
-  if (isPlaylistQueueActive && upNextQueue.length <= 1) {
+  if (isPlaylistQueueActive && upNextQueue.length <= 3) {
     isPlaylistQueueActive = false;
   }
 
   if (upNextQueue.length >= minSize) return [];
 
   isMaintainingQueue = true;
+  maintainingQueueStartedAt = Date.now();
   const added: TrackMetadata[] = [];
   try {
     const baseTrack = upNextQueue[upNextQueue.length - 1] || currentTrack;
@@ -993,6 +1121,7 @@ export async function maintainMinimumQueue(
     console.error('[Queue] Error in maintainMinimumQueue:', err);
   } finally {
     isMaintainingQueue = false;
+    maintainingQueueStartedAt = 0;
   }
   return added;
 }
@@ -1000,11 +1129,19 @@ export async function maintainMinimumQueue(
 export async function handleActiveTrackChanged(event: any) {
   if (!event) return;
   const activeTrack = event.track || event.item || (event as any).nextTrack;
-  // Guard: Ignore if event/item is null or during manual loading lock
-  if (!activeTrack || isLoadingTrack) return;
+  // Guard: Ignore if item is null or during active manual track load
+  if (!activeTrack) return;
+  if (Date.now() < suppressTransitionUntil) return;
+  if (isLoadingTrack && Date.now() - loadingStartedAt < 12000) return;
 
   const activeTrackId = activeTrack.id || activeTrack.mediaId;
-  if (activeTrackId && currentTrack?.id !== activeTrackId) {
+  const cleanActiveId = cleanTrackId(activeTrackId);
+  const currentIdMatches =
+    activeTrackId &&
+    currentTrack?.id &&
+    (currentTrack.id === activeTrackId || (cleanActiveId && cleanTrackId(currentTrack.id) === cleanActiveId));
+
+  if (activeTrackId && !currentIdMatches) {
     lastFailedTrackId = null;
     retryCount = 0;
     console.log(`[Queue] Native track changed to: ${activeTrack.title || activeTrackId}`);
@@ -1013,7 +1150,22 @@ export async function handleActiveTrackChanged(event: any) {
       if (playbackHistory.length > 30) playbackHistory.shift();
     }
 
-    const nextIndex = upNextQueue.findIndex(t => t.id === activeTrackId);
+    const activeUrl = getNativeItemUrlString(activeTrack);
+    currentResolvedStream = activeUrl
+      ? {
+          url: activeUrl,
+          mimeType: activeTrack.mimeType,
+          source: activeUrl.startsWith('file://')
+            ? 'fallback'
+            : activeUrl.includes('saavn')
+              ? 'saavn'
+              : 'youtube_direct',
+        }
+      : null;
+
+    const nextIndex = upNextQueue.findIndex(
+      (t) => t?.id === activeTrackId || (cleanActiveId && cleanTrackId(t?.id) === cleanActiveId)
+    );
     if (nextIndex !== -1) {
       currentTrack = upNextQueue[nextIndex];
       upNextQueue = upNextQueue.slice(nextIndex + 1);
@@ -1026,23 +1178,24 @@ export async function handleActiveTrackChanged(event: any) {
         artist: activeTrack.artist || 'Unknown Artist',
         artwork: activeTrack.artwork || activeTrack.artworkUrl,
         duration: activeTrack.duration,
-        url: typeof activeTrack.url === 'string' ? activeTrack.url : undefined,
+        url: activeUrl || undefined,
       };
     }
 
     if (currentTrack?.id) {
       AudioCacheService.notifyPlaybackStarted();
       playedTrackIds.add(currentTrack.id);
+      if (cleanActiveId) {
+        playedTrackIds.add(cleanActiveId);
+        playedTrackIds.add(`yt_${cleanActiveId}`);
+      }
       setLastPlayedTrack(currentTrack);
       saveListenHistory(currentTrack);
       updateAmbientColorForTrack(currentTrack);
     }
 
-    if (isPlaylistQueueActive && upNextQueue.length <= 1) {
+    if (isPlaylistQueueActive && upNextQueue.length <= 3) {
       isPlaylistQueueActive = false;
-      if (currentTrack) {
-        fetchRadioQueue(currentTrack, activeQueueSessionId).catch(() => {});
-      }
     }
 
     notifyQueueChange();
@@ -1062,10 +1215,13 @@ export async function handleActiveTrackChanged(event: any) {
     } catch {}
   }
 
-  // Push any already-cached upcoming track into ExoPlayer's native queue, then ensure >= 10 queued & trigger next-2 prefetch:
+  // Refresh any expiring native queue items, seed cached upcoming tracks, replenish at <= 3, and prefetch next 2
   try {
+    const initialActiveIndex = (await getNativeActiveIndex()) ?? 0;
+    await refreshStaleNativeQueueItems(initialActiveIndex);
+
     const nativeQueue = await getNativeQueue();
-    const activeIndex = (await getNativeActiveIndex()) ?? 0;
+    const activeIndex = (await getNativeActiveIndex()) ?? initialActiveIndex;
     const remainingAhead = nativeQueue.length - 1 - activeIndex;
 
     if (remainingAhead < 2 && upNextQueue.length > 0) {
@@ -1078,8 +1234,10 @@ export async function handleActiveTrackChanged(event: any) {
       }
     }
 
-    // Ensure queue always has >= 10 songs ahead without repeating played tracks
-    await maintainMinimumQueue(10);
+    // Ensure queue replenishes reliably when <= 3 tracks remain ahead
+    if (upNextQueue.length <= 3 || !isPlaylistQueueActive) {
+      await maintainMinimumQueue(10);
+    }
     triggerNextTracksPrefetch();
   } catch (replenishErr) {
     console.warn('[Queue] Replenish error in handleActiveTrackChanged:', replenishErr);
@@ -1087,17 +1245,28 @@ export async function handleActiveTrackChanged(event: any) {
 }
 
 export async function handleEmergencyQueueEnded() {
-  if (isLoadingTrack || isAutoTransitioning) return;
+  if (isLoadingTrack && Date.now() - loadingStartedAt < 12000) return;
+  if (
+    (isAutoTransitioning && Date.now() - autoTransitionStartedAt < 12000) ||
+    Date.now() - lastAutoTransitionAt < 1200
+  ) {
+    return;
+  }
   isAutoTransitioning = true;
+  autoTransitionStartedAt = Date.now();
   try {
     if (await handleTrackEndedForSleepTimer()) return;
-    const repeatMode = TrackPlayer.getRepeatMode();
+    let repeatMode = RepeatMode.Off;
+    try {
+      repeatMode = TrackPlayer.getRepeatMode();
+    } catch {}
     if (repeatMode !== RepeatMode.Off) return;
 
     if (upNextQueue.length > 0) {
       const next = upNextQueue[0];
       await playTrack(next, undefined, { fromQueue: true });
     } else {
+      isPlaylistQueueActive = false;
       await maintainMinimumQueue(10);
       if (upNextQueue.length > 0) {
         const next = upNextQueue[0];
@@ -1107,17 +1276,18 @@ export async function handleEmergencyQueueEnded() {
   } catch (err) {
     console.warn('[Queue] Emergency queue ended error:', err);
   } finally {
-    setTimeout(() => {
-      isAutoTransitioning = false;
-    }, 1500);
+    isAutoTransitioning = false;
+    autoTransitionStartedAt = 0;
+    lastAutoTransitionAt = Date.now();
   }
 }
 
 export const handleAutoplayTransition = handleEmergencyQueueEnded;
 
 export async function playNextTrack(forcedTrackIndex?: number) {
-  if (isResolvingAutoplay) return;
+  if (isResolvingAutoplay && Date.now() - resolvingAutoplayStartedAt < 12000) return;
   isResolvingAutoplay = true;
+  resolvingAutoplayStartedAt = Date.now();
 
   try {
     if (typeof forcedTrackIndex === 'number' && forcedTrackIndex >= 0 && forcedTrackIndex < upNextQueue.length) {
@@ -1134,6 +1304,7 @@ export async function playNextTrack(forcedTrackIndex?: number) {
       return;
     }
 
+    isPlaylistQueueActive = false;
     await maintainMinimumQueue(10);
     if (upNextQueue.length > 0) {
       const next = upNextQueue[0];
@@ -1143,6 +1314,7 @@ export async function playNextTrack(forcedTrackIndex?: number) {
     console.error('[Queue] playNextTrack error:', err);
   } finally {
     isResolvingAutoplay = false;
+    resolvingAutoplayStartedAt = 0;
   }
 }
 
@@ -1174,6 +1346,268 @@ export async function playPreviousTrack() {
   }
 }
 
+function broadcastSyncPlayIfActive(positionSec?: number) {
+  try {
+    const syncService = require('./syncService');
+    if (
+      typeof syncService.isSyncActive === 'function' &&
+      syncService.isSyncActive() &&
+      !syncService.isHandlingRemoteSync()
+    ) {
+      const pos = typeof positionSec === 'number' ? positionSec : TrackPlayer.getProgress()?.position || 0;
+      syncService.broadcastPlay(pos);
+    }
+  } catch {}
+}
+
+export async function handleRemotePlay(): Promise<void> {
+  if (isHandlingRemotePlay && Date.now() - remotePlayStartedAt < 10000) return;
+  isHandlingRemotePlay = true;
+  remotePlayStartedAt = Date.now();
+  try {
+    await setupPlayer();
+
+    let state: any = PlaybackState.Idle;
+    let isCurrentlyPlaying = false;
+    let activeNativeItem: any = null;
+    let resumePositionSec = 0;
+
+    try { state = await Promise.resolve(TrackPlayer.getPlaybackState()); } catch {}
+    try { isCurrentlyPlaying = Boolean(await Promise.resolve(TrackPlayer.isPlaying())); } catch {}
+    try { activeNativeItem = await Promise.resolve(TrackPlayer.getActiveMediaItem()); } catch {}
+    try {
+      const progress = await Promise.resolve(TrackPlayer.getProgress());
+      if (progress && typeof progress.position === 'number' && Number.isFinite(progress.position) && progress.position > 0) {
+        resumePositionSec = progress.position;
+      }
+    } catch {}
+
+    if (isCurrentlyPlaying) {
+      broadcastSyncPlayIfActive(resumePositionSec);
+      return;
+    }
+
+    const activeItemId = activeNativeItem?.id || activeNativeItem?.mediaId;
+    const activeUrl = getNativeItemUrlString(activeNativeItem);
+    const targetTrack: TrackMetadata | null =
+      currentTrack ||
+      (activeItemId
+        ? {
+            id: activeItemId,
+            title: activeNativeItem?.title || 'Unknown Title',
+            artist: activeNativeItem?.artist || 'Unknown Artist',
+            artwork: activeNativeItem?.artwork || activeNativeItem?.artworkUrl,
+            duration: activeNativeItem?.duration,
+            url: activeUrl || undefined,
+          }
+        : getLastPlayedTrack());
+
+    const stateStr = String(state || '').toLowerCase();
+    const isResumableState =
+      stateStr === 'ready' ||
+      stateStr === 'paused' ||
+      stateStr === 'buffering';
+
+    if (isResumableState && activeNativeItem && isNativeItemFresh(activeNativeItem)) {
+      console.log('[TrackPlayerService] RemotePlay: resuming active track & running 2.5s health check');
+      try {
+        await Promise.resolve(TrackPlayer.play());
+      } catch {}
+
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        let nowPlaying = false;
+        let nowState = '';
+        try { nowPlaying = Boolean(await Promise.resolve(TrackPlayer.isPlaying())); } catch {}
+        try { nowState = String((await Promise.resolve(TrackPlayer.getPlaybackState())) || '').toLowerCase(); } catch {}
+
+        if (nowPlaying || nowState === 'playing') {
+          broadcastSyncPlayIfActive(resumePositionSec);
+          return;
+        }
+        if (nowState === 'error' || nowState === 'ended') {
+          break;
+        }
+      }
+      console.warn('[TrackPlayerService] RemotePlay: track failed 2.5s health check, recovering fresh stream...');
+    } else {
+      console.log(`[TrackPlayerService] RemotePlay: recovering directly (state=${stateStr}, hasItem=${Boolean(activeNativeItem)})`);
+    }
+
+    const recoveryPositionSec = stateStr === 'ended' ? 0 : resumePositionSec;
+    if (targetTrack && targetTrack.id) {
+      invalidateStreamCache(targetTrack.id);
+      const shouldDropLocalCache = activeUrl.startsWith('file://') && stateStr !== 'ended';
+      if (shouldDropLocalCache) {
+        await AudioCacheService.deleteCachedTrack(targetTrack.id).catch(() => {});
+      }
+      await playTrack(targetTrack, undefined, {
+        preserveQueue: true,
+        forceFallback: true,
+        bypassCache: shouldDropLocalCache || !activeUrl.startsWith('file://'),
+        resumePositionSec: recoveryPositionSec,
+      });
+      broadcastSyncPlayIfActive(recoveryPositionSec);
+      return;
+    }
+
+    if (upNextQueue.length === 0) {
+      isPlaylistQueueActive = false;
+      await maintainMinimumQueue(10);
+    }
+    if (upNextQueue.length > 0) {
+      await playTrack(upNextQueue[0], undefined, {
+        fromQueue: true,
+        forceFallback: true,
+        bypassCache: true,
+      });
+      broadcastSyncPlayIfActive(0);
+    }
+  } catch (err) {
+    console.warn('[TrackPlayerService] handleRemotePlay error:', err);
+  } finally {
+    isHandlingRemotePlay = false;
+    remotePlayStartedAt = 0;
+  }
+}
+
+export async function handleRemotePause(): Promise<void> {
+  try {
+    await Promise.resolve(TrackPlayer.pause());
+  } catch {}
+  try {
+    const syncService = require('./syncService');
+    if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
+      const p = (await Promise.resolve(TrackPlayer.getProgress()))?.position || 0;
+      syncService.broadcastPause(p);
+    }
+  } catch {}
+}
+
+export async function handleRemoteNext(): Promise<void> {
+  await playNextTrack();
+  try {
+    const syncService = require('./syncService');
+    if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
+      syncService.broadcastTrackChange(currentTrack, upNextQueue);
+    }
+  } catch {}
+}
+
+export async function handleRemotePrevious(): Promise<void> {
+  await playPreviousTrack();
+  try {
+    const syncService = require('./syncService');
+    if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
+      syncService.broadcastTrackChange(currentTrack, upNextQueue);
+    }
+  } catch {}
+}
+
+export async function handleRemoteSeek(position?: number): Promise<void> {
+  if (typeof position !== 'number' || !Number.isFinite(position)) return;
+  try {
+    await Promise.resolve(TrackPlayer.seekTo(position));
+  } catch {}
+  try {
+    const syncService = require('./syncService');
+    if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
+      syncService.broadcastSeek(position);
+    }
+  } catch {}
+}
+
+export async function handlePlaybackError(error: any): Promise<void> {
+  console.warn('[TrackPlayer] Playback error encountered:', error);
+  clearStallWatchdog();
+  const failedId = currentTrack?.id;
+  if (failedId) {
+    invalidateStreamCache(failedId);
+    await AudioCacheService.deleteCachedTrack(failedId).catch(() => {});
+  }
+
+  if (currentTrack && failedId && lastFailedTrackId !== failedId) {
+    lastFailedTrackId = failedId;
+    retryCount = 1;
+    try {
+      showToast('Switching to alternate audio stream...', 'info');
+      const failedWasAdaptive =
+        currentResolvedStream?.isAdaptive === true ||
+        Boolean(
+          currentResolvedStream?.url &&
+            currentResolvedStream.url.includes('googlevideo.com') &&
+            !currentResolvedStream.url.includes('itag=18')
+        );
+      let fallbackStream = await getResolvedStreamInfo(failedId, {
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+        duration: currentTrack.duration,
+        bypassCache: true,
+        preferLowBitrate: !failedWasAdaptive,
+        forceFallback: true,
+        excludeAdaptive: failedWasAdaptive,
+        excludeItags: currentResolvedStream?.itag ? [currentResolvedStream.itag] : undefined,
+        excludeSources: currentResolvedStream?.source === 'saavn' ? ['saavn'] : undefined,
+      });
+      if (!fallbackStream?.url && !currentResolvedStream?.url?.startsWith('file://')) {
+        const buffered = await AudioCacheService.cacheBoundedStreamForPlayback(
+          currentTrack,
+          undefined,
+          !failedWasAdaptive
+        );
+        if (buffered?.url) {
+          fallbackStream = {
+            url: buffered.url,
+            mimeType: buffered.mimeType || 'audio/mp4',
+            source: 'fallback',
+          };
+        }
+      }
+      if (fallbackStream?.url && currentTrack?.id === failedId) {
+        currentResolvedStream = fallbackStream;
+        const formatted = formatForTrackPlayer(currentTrack, fallbackStream);
+        if (typeof (TrackPlayer as any).setMediaItem === 'function') {
+          suppressTransitionUntil = Date.now() + 500;
+          await (TrackPlayer as any).setMediaItem(formatted);
+          await TrackPlayer.play();
+        } else {
+          await playTrack({ ...currentTrack, url: fallbackStream.url }, undefined, {
+            preserveQueue: true,
+            forceFallback: true,
+            bypassCache: true,
+          });
+        }
+        return;
+      }
+    } catch (recoveryErr) {
+      console.warn('[TrackPlayer] PlaybackError alternate fallback recovery failed:', recoveryErr);
+    }
+  }
+
+  showToast('Track unplayable, skipping to next...', 'info');
+  try {
+    await playNextTrack();
+  } catch (e) {
+    console.warn('[TrackPlayer] playNextTrack failed after error:', e);
+  }
+}
+
+export async function handlePlaybackStateChanged(event: any): Promise<void> {
+  const rawState = event?.state;
+  const stateStr = typeof rawState === 'string' ? rawState.toLowerCase() : '';
+  if (rawState === PlaybackState.Buffering || stateStr === 'buffering' || stateStr === 'loading') {
+    startStallWatchdog();
+  } else if (rawState === PlaybackState.Ready || stateStr === 'ready' || stateStr === 'playing') {
+    clearStallWatchdog();
+  } else if (rawState === PlaybackState.Ended || stateStr === 'ended') {
+    clearStallWatchdog();
+    await handleEmergencyQueueEnded();
+  } else if (rawState === PlaybackState.Error || stateStr === 'error') {
+    clearStallWatchdog();
+  }
+}
+
 export async function setupPlayer(): Promise<boolean> {
   if (isPlayerSetup) return true;
   try {
@@ -1181,7 +1615,8 @@ export async function setupPlayer(): Promise<boolean> {
     // minBuffer/maxBuffer/playBuffer/backBuffer in PlayerConfig.
     TrackPlayer.setupPlayer({
       android: {
-        taskRemovedBehavior: 'stop'
+        taskRemovedBehavior: 'stop',
+        wakeMode: 'network',
       }
     });
     AudioCacheService.initAudioCache().catch(() => {});
@@ -1197,7 +1632,7 @@ export async function setupPlayer(): Promise<boolean> {
       perCommandHandling: {
         [PlayerCommand.Next]: 'js',
         [PlayerCommand.Previous]: 'js',
-        [PlayerCommand.PlayPause]: 'native',
+        [PlayerCommand.PlayPause]: 'js',
         [PlayerCommand.Seek]: 'native',
       }
     });
@@ -1258,151 +1693,37 @@ export async function setupPlayer(): Promise<boolean> {
       // 3. Remote control events from lockscreen, notification shade, Bluetooth, or headset
       TrackPlayer.addEventListener(Event.RemoteNext, async () => {
         console.log('[TrackPlayerService] RemoteNext triggered from media notification/controls');
-        await playNextTrack();
-        try {
-          const syncService = require('./syncService');
-          if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
-            syncService.broadcastTrackChange(currentTrack, upNextQueue);
-          }
-        } catch {}
+        await handleRemoteNext();
       });
 
       TrackPlayer.addEventListener(Event.RemotePrevious, async () => {
         console.log('[TrackPlayerService] RemotePrevious triggered from media notification/controls');
-        await playPreviousTrack();
-        try {
-          const syncService = require('./syncService');
-          if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
-            syncService.broadcastTrackChange(currentTrack, upNextQueue);
-          }
-        } catch {}
+        await handleRemotePrevious();
       });
 
       TrackPlayer.addEventListener(Event.RemotePlay, async () => {
         console.log('[TrackPlayerService] RemotePlay triggered');
-        try { await TrackPlayer.play(); } catch {}
-        try {
-          const syncService = require('./syncService');
-          if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
-            const p = (await TrackPlayer.getProgress())?.position || 0;
-            syncService.broadcastPlay(p);
-          }
-        } catch {}
+        await handleRemotePlay();
       });
 
       TrackPlayer.addEventListener(Event.RemotePause, async () => {
         console.log('[TrackPlayerService] RemotePause triggered');
-        try { await TrackPlayer.pause(); } catch {}
-        try {
-          const syncService = require('./syncService');
-          if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
-            const p = (await TrackPlayer.getProgress())?.position || 0;
-            syncService.broadcastPause(p);
-          }
-        } catch {}
+        await handleRemotePause();
       });
 
       TrackPlayer.addEventListener(Event.RemoteSeek, async (event: any) => {
         console.log('[TrackPlayerService] RemoteSeek triggered', event?.position);
-        if (typeof event?.position === 'number') {
-          try { await TrackPlayer.seekTo(event.position); } catch {}
-          try {
-            const syncService = require('./syncService');
-            if (typeof syncService.isSyncActive === 'function' && syncService.isSyncActive() && !syncService.isHandlingRemoteSync()) {
-              syncService.broadcastSeek(event.position);
-            }
-          } catch {}
-        }
+        await handleRemoteSeek(event?.position);
       });
 
       // 4. Playback error recovery: invalidate stale URL/cached file and try alternate fallback once before skipping
       TrackPlayer.addEventListener(Event.PlaybackError, async (error: any) => {
-        console.warn('[TrackPlayer] Playback error encountered:', error);
-        clearStallWatchdog();
-        const failedId = currentTrack?.id;
-        if (failedId) {
-          invalidateStreamCache(failedId);
-          await AudioCacheService.deleteCachedTrack(failedId);
-        }
-
-        if (currentTrack && failedId && lastFailedTrackId !== failedId) {
-          lastFailedTrackId = failedId;
-          retryCount = 1;
-          try {
-            showToast('Switching to alternate audio stream...', 'info');
-            const failedWasAdaptive =
-              currentResolvedStream?.isAdaptive === true ||
-              Boolean(
-                currentResolvedStream?.url &&
-                  currentResolvedStream.url.includes('googlevideo.com') &&
-                  !currentResolvedStream.url.includes('itag=18')
-              );
-            let fallbackStream = await getResolvedStreamInfo(failedId, {
-              title: currentTrack.title,
-              artist: currentTrack.artist,
-              duration: currentTrack.duration,
-              bypassCache: true,
-              preferLowBitrate: !failedWasAdaptive,
-              forceFallback: true,
-              excludeAdaptive: failedWasAdaptive,
-              excludeItags: currentResolvedStream?.itag ? [currentResolvedStream.itag] : undefined,
-              excludeSources: currentResolvedStream?.source === 'saavn' ? ['saavn'] : undefined,
-            });
-            if (!fallbackStream?.url && !currentResolvedStream?.url?.startsWith('file://')) {
-              const buffered = await AudioCacheService.cacheBoundedStreamForPlayback(
-                currentTrack,
-                undefined,
-                !failedWasAdaptive
-              );
-              if (buffered?.url) {
-                fallbackStream = {
-                  url: buffered.url,
-                  mimeType: buffered.mimeType || 'audio/mp4',
-                  source: 'fallback',
-                };
-              }
-            }
-            if (fallbackStream?.url && currentTrack?.id === failedId) {
-              currentResolvedStream = fallbackStream;
-              const formatted = formatForTrackPlayer(currentTrack, fallbackStream);
-              if (typeof (TrackPlayer as any).setMediaItem === 'function') {
-                await (TrackPlayer as any).setMediaItem(formatted);
-                await TrackPlayer.play();
-              } else {
-                await playTrack({ ...currentTrack, url: fallbackStream.url }, undefined, { fromQueue: true });
-              }
-              return;
-            }
-          } catch (recoveryErr) {
-            console.warn('[TrackPlayer] PlaybackError alternate fallback recovery failed:', recoveryErr);
-          }
-        }
-
-        showToast('Track unplayable, skipping to next...', 'info');
-        try {
-          if (typeof (TrackPlayer as any).skipToNext === 'function') {
-            await (TrackPlayer as any).skipToNext();
-          } else {
-            await playNextTrack();
-          }
-        } catch (e) {
-          console.warn('[TrackPlayer] skipToNext failed after error:', e);
-          try {
-            await playNextTrack();
-          } catch {}
-        }
+        await handlePlaybackError(error);
       });
 
-      // 5. Playback state monitoring for 7-second stall watchdog
+      // 5. Playback state monitoring for stall watchdog and queue-ended recovery
       TrackPlayer.addEventListener(Event.PlaybackStateChanged, async (event: any) => {
-        const state = event?.state;
-        if (state === PlaybackState.Buffering || state === 'buffering' || state === 'loading') {
-          startStallWatchdog();
-        } else if (state === PlaybackState.Ready || state === 'ready' || state === 'playing') {
-          clearStallWatchdog();
-        } else if (state === PlaybackState.Ended || state === PlaybackState.Error) {
-          clearStallWatchdog();
-        }
+        await handlePlaybackStateChanged(event);
       });
 
       TrackPlayer.addEventListener(Event.IsPlayingChanged, async (event: any) => {
@@ -1502,6 +1823,11 @@ export function formatForTrackPlayer(
       artwork: metadata.artwork || undefined,
       artworkUrl: metadata.artwork || undefined,
       duration: metadata.duration,
+      extras: {
+        resolvedAt: 0,
+        isLocalFile: true,
+        trackId: metadata.id,
+      },
       ...(streamObj?.mimeType ? { mimeType: streamObj.mimeType } : {}),
     };
   }
@@ -1534,6 +1860,11 @@ export function formatForTrackPlayer(
     artwork: metadata.artwork || undefined,
     artworkUrl: metadata.artwork || undefined,
     duration: metadata.duration,
+    extras: {
+      resolvedAt: Date.now(),
+      isLocalFile: false,
+      trackId: metadata.id,
+    },
     ...(streamObj?.mimeType ? { mimeType: streamObj.mimeType } : {}),
   };
 }
@@ -1617,7 +1948,14 @@ export async function playFromQueue(index: number): Promise<void> {
 export async function playTrack(
   selectedTrack: TrackMetadata, 
   newQueue?: TrackMetadata[],
-  options?: { fromQueue?: boolean; isPrevious?: boolean } | boolean
+  options?: {
+    fromQueue?: boolean;
+    isPrevious?: boolean;
+    preserveQueue?: boolean;
+    forceFallback?: boolean;
+    bypassCache?: boolean;
+    resumePositionSec?: number;
+  } | boolean
 ): Promise<void> {
   // Cancel any stale in-flight resolution from a previous tap so slow networks don't hijack playback
   if (activePlayAbortController) {
@@ -1632,29 +1970,40 @@ export async function playTrack(
   lastFailedTrackId = null;
   retryCount = 0;
 
-  let initialTrack = selectedTrack;
-  registerTrackMetadata(selectedTrack);
-  if (selectedTrack?.id && (selectedTrack.id.startsWith('chart_') || selectedTrack.id.startsWith('new_release_'))) {
-    initialTrack = await resolveTrackForPlayback(selectedTrack);
-  }
-  if (playAbortController.signal.aborted) return;
-
-  const safeTrack = sanitizeTrack(initialTrack);
-  if (!safeTrack || !safeTrack.id) {
-    console.warn('[TrackPlayerService] playTrack called without valid track');
-    return;
-  }
-
   const isFromQueue = typeof options === 'boolean' ? options : options?.fromQueue === true;
   const isPrevious = typeof options === 'object' && options?.isPrevious === true;
+  const preserveQueue = typeof options === 'object' && options?.preserveQueue === true;
+  const forceFallback = typeof options === 'object' && options?.forceFallback === true;
+  const bypassCache = typeof options === 'object' && options?.bypassCache === true;
+  const resumePositionSec =
+    typeof options === 'object' &&
+    typeof options?.resumePositionSec === 'number' &&
+    Number.isFinite(options.resumePositionSec) &&
+    options.resumePositionSec > 0
+      ? options.resumePositionSec
+      : 0;
+
   isLoadingTrack = true;
+  loadingStartedAt = Date.now();
 
   try {
+    let initialTrack = selectedTrack;
+    registerTrackMetadata(selectedTrack);
+    if (selectedTrack?.id && (selectedTrack.id.startsWith('chart_') || selectedTrack.id.startsWith('new_release_'))) {
+      initialTrack = await resolveTrackForPlayback(selectedTrack);
+    }
+    if (playAbortController.signal.aborted) return;
+
+    const safeTrack = sanitizeTrack(initialTrack);
+    if (!safeTrack || !safeTrack.id) {
+      console.warn('[TrackPlayerService] playTrack called without valid track');
+      return;
+    }
+
     const isPlayerReady = await setupPlayer();
     if (playAbortController.signal.aborted) return;
     if (!isPlayerReady) {
       console.warn('[TrackPlayerService] TrackPlayer setup failed or service unavailable');
-      isLoadingTrack = false;
       return;
     }
 
@@ -1681,10 +2030,9 @@ export async function playTrack(
         playbackHistory = [];
         upNextQueue = [...sanitizedQueue];
       }
-    } else if (isPrevious) {
-      // Backwards navigation:
-      // playPreviousTrack already unshifted the track to upNextQueue.
-      // Do not slice upNextQueue, preserve isPlaylistQueueActive.
+    } else if (isPrevious || preserveQueue) {
+      // Backwards navigation or current-track stream recovery:
+      // Preserve upNextQueue, playbackHistory, and isPlaylistQueueActive intact.
       upNextQueue = upNextQueue.filter(t => {
         if (!t?.id) return false;
         return t.id !== safeTrack.id && (cleanTargetId ? cleanTrackId(t.id) !== cleanTargetId : true);
@@ -1722,7 +2070,7 @@ export async function playTrack(
     });
     upNextQueue.forEach(registerTrackMetadata);
 
-    if (!isFromQueue && !isPrevious) {
+    if (!isFromQueue && !isPrevious && !preserveQueue) {
       isShuffleActive = false;
       preShuffleUpNextQueue = [];
       notifyShuffleListeners();
@@ -1741,6 +2089,8 @@ export async function playTrack(
     // Resolve playback URL: 1) permanent offline download, 2) AudioCacheService local file, 3) progressive stream URL
     currentResolvedStream = null;
     const resolvedStream = await resolveStreamInfo(currentTrack, {
+      bypassCache,
+      forceFallback,
       signal: playAbortController.signal,
     });
     if (playAbortController.signal.aborted || currentSession !== activeQueueSessionId) {
@@ -1749,7 +2099,6 @@ export async function playTrack(
 
     if (!resolvedStream?.url || (!resolvedStream.url.startsWith('http') && !resolvedStream.url.startsWith('file://'))) {
       showToast('Could not load audio stream. Check connection.', 'alert-circle');
-      isLoadingTrack = false;
       return;
     }
 
@@ -1760,64 +2109,65 @@ export async function playTrack(
       startStallWatchdog(currentTrack.id);
     }
 
-    if (AppState.currentState !== 'active') {
-      await executeSeamlessTransition(currentTrack, resolvedStream);
-    } else {
+    if (AppState.currentState === 'active') {
       if (typeof (TrackPlayer as any).reset === 'function') {
         try { await (TrackPlayer as any).reset(); } catch {}
       }
       if (typeof (TrackPlayer as any).clear === 'function') {
         try { await (TrackPlayer as any).clear(); } catch {}
       }
+    }
 
-      // Only pre-seed next tracks into ExoPlayer if already available locally on disk
-      // so the active track gets 100% of network bandwidth on slow connections.
-      const readySeedNext: any[] = [];
-      for (const t of upNextQueue
-        .filter(item => item?.id && item.id !== safeTrack.id && (cleanTargetId ? cleanTrackId(item.id) !== cleanTargetId : true))
-        .slice(0, 2)) {
-        const localUri = (await getPermanentLocalUri(t)) || (await AudioCacheService.getCachedUri(t.id));
-        if (localUri) {
-          readySeedNext.push(formatForTrackPlayer(t, localUri));
-        }
-      }
-
-      if (playAbortController.signal.aborted || currentSession !== activeQueueSessionId) {
-        return;
-      }
-
-      const seed = [
-        formatForTrackPlayer(currentTrack || safeTrack, resolvedStream),
-        ...readySeedNext,
-      ];
-
-      if (typeof setMediaItems === 'function') {
-        await setMediaItems(seed, 0);
-      } else if (typeof (TrackPlayer as any).setMediaItems === 'function') {
-        await (TrackPlayer as any).setMediaItems(seed, 0);
-      } else if (typeof (TrackPlayer as any).add === 'function') {
-        await (TrackPlayer as any).add(seed);
-      } else {
-        await addTracksToNativeQueue(seed);
-      }
-
-      resetSleepPaused();
-
-      if (typeof play === 'function') {
-        await play();
-      } else {
-        await TrackPlayer.play();
+    // Only pre-seed next tracks into ExoPlayer if already available locally on disk
+    // so the active track gets 100% of network bandwidth on slow connections.
+    const readySeedNext: any[] = [];
+    for (const t of upNextQueue
+      .filter(item => item?.id && item.id !== safeTrack.id && (cleanTargetId ? cleanTrackId(item.id) !== cleanTargetId : true))
+      .slice(0, 2)) {
+      const localUri = (await getPermanentLocalUri(t)) || (await AudioCacheService.getCachedUri(t.id));
+      if (localUri) {
+        readySeedNext.push(formatForTrackPlayer(t, localUri));
       }
     }
 
-    if (activePlayAbortController === playAbortController) {
-      activePlayAbortController = null;
+    if (playAbortController.signal.aborted || currentSession !== activeQueueSessionId) {
+      return;
+    }
+
+    const seed = [
+      formatForTrackPlayer(currentTrack || safeTrack, resolvedStream),
+      ...readySeedNext,
+    ];
+
+    suppressTransitionUntil = Date.now() + 600;
+
+    if (typeof (TrackPlayer as any).setMediaItems === 'function') {
+      await (TrackPlayer as any).setMediaItems(seed, 0);
+    } else if (typeof setMediaItems === 'function') {
+      await setMediaItems(seed, 0);
+    } else if (typeof (TrackPlayer as any).add === 'function') {
+      await (TrackPlayer as any).add(seed);
+    } else {
+      await addTracksToNativeQueue(seed);
+    }
+
+    if (resumePositionSec > 0.5) {
+      try {
+        await TrackPlayer.seekTo(resumePositionSec);
+      } catch {}
+    }
+
+    resetSleepPaused();
+
+    if (typeof TrackPlayer.play === 'function') {
+      await TrackPlayer.play();
+    } else if (typeof play === 'function') {
+      await play();
     }
 
     // Mark actual playback start time so background prefetch waits ~1.5s from playback start
     AudioCacheService.notifyPlaybackStarted();
     notifyQueueListeners();
-    setTimeout(() => { isLoadingTrack = false; }, 1200);
 
     // Schedule non-blocking background prefetch of next 2 tracks (waits ~1.5s from play start)
     triggerNextTracksPrefetch(currentSession);
@@ -1826,8 +2176,8 @@ export async function playTrack(
     if (!isPrevious) {
       setTimeout(() => {
         if (currentSession !== activeQueueSessionId) return;
-        if (!isPlaylistQueueActive || upNextQueue.length <= 1) {
-          fetchRadioQueue(selectedTrack, currentSession).catch(() => {});
+        if (!isPlaylistQueueActive || upNextQueue.length <= 3) {
+          fetchRadioQueue(safeTrack, currentSession).catch(() => {});
         } else {
           maintainMinimumQueue(10, currentSession).catch(() => {});
         }
@@ -1848,7 +2198,14 @@ export async function playTrack(
     } catch {}
   } catch (error: any) {
     console.error('[TrackPlayerService] playTrack error:', error);
-    isLoadingTrack = false;
+  } finally {
+    if (activePlayAbortController === playAbortController) {
+      activePlayAbortController = null;
+    }
+    if (activePlayAbortController === null) {
+      isLoadingTrack = false;
+      loadingStartedAt = 0;
+    }
   }
 }
 

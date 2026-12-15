@@ -4,7 +4,7 @@ import { TrackMetadata, Playlist, getListenHistory } from '../utils/storage';
 const API_BASE = 'https://sukoon-api.vercel.app';
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const FAST_FALLBACK_THRESHOLD_MS = 2500;
-const STREAM_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const STREAM_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
 
 const IOS_PLAYER_UA =
   'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)';
@@ -239,12 +239,13 @@ interface StreamFormatCandidate {
   isAdaptive?: boolean;
 }
 
-function isUrlNotExpired(url: string): boolean {
+export function isUrlNotExpired(url: string, minRemainingMs: number = 180_000): boolean {
   try {
+    if (!url || !url.startsWith('http')) return true;
     const match = url.match(/[?&]expire=(\d+)/);
     if (match && match[1]) {
       const expireMs = Number(match[1]) * 1000;
-      if (expireMs - Date.now() < 90_000) {
+      if (expireMs - Date.now() < minRemainingMs) {
         return false;
       }
     }
